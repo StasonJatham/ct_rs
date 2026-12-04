@@ -45,10 +45,20 @@ re:^\*\.üäö\.de$
 ```
 
 - Write Rust regex syntax without slash delimiters. Use `\.` for a literal dot. Lookaround and backreferences are unsupported. For a complete hostname, anchor both ends. For a complete label, use dot or string boundaries.
-- ct_rs lowercases ASCII certificate names and strips terminal dots before matching. A leading `*.` remains visible. Decide explicitly whether each regex should include wildcard names.
+- ct_rs lowercases ASCII certificate names and strips a trailing dot before matching.
 - `domain:` converts Unicode and Punycode to the same IDNA form. Unicode literals can match decoded Punycode hostnames. Regexes run on the Punycode form and can also match the decoded Unicode form. A Unicode regex is case-sensitive unless it specifies a flag such as `(?i)`.
 - Each `domain:` label must be 1–63 ASCII characters after IDNA conversion. The full name can be up to 253 characters excluding an optional root dot. Labels allow letters, digits, and interior hyphens. Put wildcard logic in a regex. Hostname rules take names without schemes, paths, or ports.
 - IP addresses, socket addresses, and CIDRs are skipped with a line-numbered warning. Invalid domain or regex lines fail initial validation. A running monitor keeps its last valid rules if a reload fails.
+
+### Wildcard certificate names
+
+Each certificate name (SAN) is matched separately. `*.example.org` stays one literal name, even if the same certificate also lists `api.example.org`.
+
+- Both wildcard and concrete names under the domain: `domain:example.org`.
+- Only the exact wildcard name: `re:^\*\.example\.org$`.
+- Only the concrete hostname: `re:^api\.example\.org$`.
+
+Test both names when a filter should distinguish them. Quote `'*.example.org'` when passing it to the CLI.
 
 ## Prove correctness before timing
 
