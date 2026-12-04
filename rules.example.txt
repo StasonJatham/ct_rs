@@ -1,0 +1,8 @@
+# Plain lines are case-insensitive substrings.
+example.com
+
+# Regex rules run on lowercase DNS names, including any leading wildcard.
+re:(^|\.)example\.org$
+
+# A domain and its subdomains, matched on DNS label boundaries.
+domain:example.net

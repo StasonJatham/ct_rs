@@ -1,0 +1,18 @@
+/target/
+__pycache__/
+*.py[cod]
+.DS_Store
+
+# Local rules, credentials, and output
+/rules.txt
+.env
+.env.*
+!.env.example
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.db
+*.db-*
+*.monitor-lock
+*.jsonl

@@ -1,0 +1,99 @@
+use aho_corasick::AhoCorasick;
+use anyhow::{Context, Result};
+use regex::RegexSet;
+use std::collections::HashSet;
+
+pub struct Rules {
+    domains: HashSet<String>,
+    literals: Option<AhoCorasick>,
+    regexes: RegexSet,
+}
+
+impl Rules {
+    pub fn compile(source: &str) -> Result<Self> {
+        let mut domains = HashSet::new();
+        let mut literals = Vec::new();
+        let mut regexes = Vec::new();
+        for line in source.lines().map(str::trim) {
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if let Some(pattern) = line.strip_prefix("re:") {
+                anyhow::ensure!(!pattern.is_empty(), "empty regex rule");
+                regexes.push(pattern);
+            } else if let Some(domain) = line.strip_prefix("domain:") {
+                let domain = domain.trim_end_matches('.');
+                anyhow::ensure!(
+                    !domain.is_empty()
+                        && domain.len() <= 253
+                        && domain.split('.').all(|label| {
+                            !label.is_empty()
+                                && label.len() <= 63
+                                && label.as_bytes()[0] != b'-'
+                                && !label.ends_with('-')
+                                && label
+                                    .bytes()
+                                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                        }),
+                    "invalid ASCII DNS domain {domain:?}"
+                );
+                domains.insert(domain.to_ascii_lowercase());
+            } else {
+                literals.push(line);
+            }
+        }
+        Ok(Self {
+            domains,
+            literals: if literals.is_empty() {
+                None
+            } else {
+                Some(
+                    AhoCorasick::builder()
+                        .ascii_case_insensitive(true)
+                        .build(literals)
+                        .context("compile literal rules")?,
+                )
+            },
+            regexes: RegexSet::new(regexes).context("compile regex rules")?,
+        })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.domains.is_empty() && self.literals.is_none() && self.regexes.is_empty()
+    }
+
+    /// Match an ASCII-lowercase hostname without a terminal dot.
+    pub fn matches(&self, host: &str) -> bool {
+        if !self.domains.is_empty()
+            && std::iter::once(host)
+                .chain(host.match_indices('.').map(|(index, _)| &host[index + 1..]))
+                .any(|suffix| self.domains.contains(suffix))
+        {
+            return true;
+        }
+        self.literals.as_ref().is_some_and(|set| set.is_match(host)) || self.regexes.is_match(host)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn domain_rules_match_only_complete_labels() {
+        let rules = Rules::compile("domain:EXAMPLE.org.\nteam-\nre:^edge\\d+").unwrap();
+        for host in [
+            "example.org",
+            "*.example.org",
+            "www.example.org",
+            "a.team-42.net",
+            "edge9.net",
+        ] {
+            assert!(rules.matches(host), "{host}");
+        }
+        for host in ["otherexample.org", "example.org.evil", "org"] {
+            assert!(!rules.matches(host), "{host}");
+        }
+        assert!(Rules::compile("domain:-invalid.org").is_err());
+    }
+}
