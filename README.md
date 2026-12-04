@@ -52,7 +52,7 @@ literal wildcard names such as `*.example.net`.
 ./target/release/ct_rs -r rules.txt --rule-audit -d matches.sqlite
 ```
 
-[Starter rules](examples/rules.txt) · [Rule-writing skill for agents](.agents/skills/ct-rs-rules/SKILL.md)
+[Starter rules](examples/rules.txt) · [Rule-writing skill for agents](.agents/skills/ct-rs-rules/SKILL.md) · [Architecture](docs/architecture.md)
 
 ## Performance
 
