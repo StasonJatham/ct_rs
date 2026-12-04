@@ -176,3 +176,110 @@ impl Output {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_batch_rolls_back_matches_cursor_and_audit_sample() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("matches.sqlite");
+        let mut output = Output::open(Some(db_path.clone())).unwrap();
+        let log = "https://log.example/";
+        let entry = |index| Match {
+            index,
+            hosts: vec![format!("host{index}.example")],
+            certificate_der: None,
+        };
+        output.save(log, 5, &[entry(4)], VecDeque::new()).unwrap();
+        assert!(Output::open(Some(db_path.clone())).is_err());
+        let observer = Connection::open(&db_path).unwrap();
+        observer
+            .execute_batch(
+                "CREATE TRIGGER reject_sample BEFORE INSERT ON audit_samples
+             BEGIN SELECT RAISE(ABORT, 'fixture write failure'); END;",
+            )
+            .unwrap();
+
+        // The failure happens after both the match insert and the cursor upsert.
+        assert!(
+            output
+                .save(log, 6, &[entry(5)], VecDeque::from(["example".to_owned()]))
+                .is_err()
+        );
+        assert_eq!(output.position(log).unwrap(), Some(5));
+        assert_eq!(
+            observer
+                .query_row("SELECT group_concat(entry_index) FROM matches", [], |row| {
+                    row.get::<_, String>(0)
+                })
+                .unwrap(),
+            "4"
+        );
+        assert_eq!(
+            observer
+                .query_row("SELECT count(*) FROM audit_samples", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+
+        observer
+            .execute_batch("DROP TRIGGER reject_sample")
+            .unwrap();
+        output
+            .save(log, 6, &[entry(5)], VecDeque::from(["example".to_owned()]))
+            .unwrap();
+        drop(output);
+        let reopened = Output::open(Some(db_path)).unwrap();
+        assert_eq!(reopened.position(log).unwrap(), Some(6));
+        assert_eq!(
+            observer
+                .query_row("SELECT count(*) FROM matches", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+    }
+
+    #[test]
+    fn saved_audit_hosts_are_the_latest_thousand_in_order_across_batches() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("matches.sqlite");
+        assert!(audit::saved_hosts(&path).unwrap().is_none());
+        let legacy = Connection::open(&path).unwrap();
+        assert!(audit::saved_hosts(&path).unwrap().is_none());
+        drop(legacy);
+
+        let mut output = Output::open(Some(path.clone())).unwrap();
+        let host = |index| format!("host{index}.example");
+        for (start, end, log) in [
+            (0, 400, "https://a.example/"),
+            (400, 900, "https://b.example/"),
+            (900, 1_003, "https://a.example/"),
+            (1_003, 1_209, "https://b.example/"),
+            (1_209, 1_440, "https://a.example/"),
+        ] {
+            output
+                .save(log, end, &[], (start..end).map(host).collect())
+                .unwrap();
+            let saved = audit::saved_hosts(&path).unwrap();
+            if end < 1_000 {
+                assert!(saved.is_none());
+            } else {
+                assert_eq!(
+                    saved.unwrap(),
+                    (end - 1_000..end).map(host).collect::<Vec<_>>()
+                );
+            }
+        }
+        let db = Connection::open(&path).unwrap();
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM audit_samples", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            4
+        );
+    }
+}
