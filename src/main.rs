@@ -94,6 +94,15 @@ struct Args {
         conflicts_with = "resume"
     )]
     rule_audit: bool,
+    /// Print MATCH or MISS for a hostname and exit. Repeat for multiple hostnames.
+    #[arg(long, value_name = "HOST", help_heading = "Offline rule checks", conflicts_with_all = ["rule_audit", "db"])]
+    check_host: Vec<String>,
+    /// Fail if this hostname does not match. Repeat for multiple hostnames.
+    #[arg(long, value_name = "HOST", help_heading = "Offline rule checks", conflicts_with_all = ["rule_audit", "db"])]
+    expect_match: Vec<String>,
+    /// Fail if this hostname matches. Repeat for multiple hostnames.
+    #[arg(long, value_name = "HOST", help_heading = "Offline rule checks", conflicts_with_all = ["rule_audit", "db"])]
+    expect_miss: Vec<String>,
 }
 
 struct Worker {
@@ -119,6 +128,31 @@ fn main() -> Result<()> {
             "{}:{line}: skipped unsupported IP rule {rule:?}",
             args.rules.display()
         );
+    }
+    let checks = [
+        (&args.check_host, None),
+        (&args.expect_match, Some(true)),
+        (&args.expect_miss, Some(false)),
+    ];
+    if checks.iter().any(|(hosts, _)| !hosts.is_empty()) {
+        let mut failures = 0;
+        for (hosts, expected) in checks {
+            for host in hosts {
+                let matched = compiled
+                    .check_hostname(host)
+                    .with_context(|| format!("invalid hostname {host:?}"))?;
+                let outcome = if matched { "MATCH" } else { "MISS" };
+                if let Some(expected) = expected.filter(|expected| *expected != matched) {
+                    let wanted = if expected { "MATCH" } else { "MISS" };
+                    eprintln!("{outcome} {host} (expected {wanted})");
+                    failures += 1;
+                } else {
+                    println!("{outcome} {host}");
+                }
+            }
+        }
+        anyhow::ensure!(failures == 0, "{failures} hostname checks failed");
+        return Ok(());
     }
     let sqlite = args.db.is_some();
     if args.rule_audit {

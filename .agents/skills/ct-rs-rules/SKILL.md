@@ -54,35 +54,26 @@ re:^\*\.üäö\.de$
 
 List expected hits and misses per rule. Include near misses that would reveal loose boundaries, such as a suffix look-alike, a matching string inside another label, or an extra suffix. Add wildcard SANs and Punycode versions where relevant. Test a rule in isolation first because another rule in the same file can hide a false positive.
 
-Use one local DER certificate per expected hostname. The benchmark reports **matched certificates per pass**. With one hostname SAN per fixture, a single-fixture invocation must produce one match for a hit and zero for a miss. Use Punycode in the certificate's DNS SAN when testing an internationalized name.
-
-This example checks a domain boundary with two self-signed fixtures. It requires OpenSSL with `req -addext` support.
+Run the offline hostname check against the candidate rules file. It uses the
+same matcher as live monitoring and accepts Unicode, Punycode, and a leading
+wildcard. It needs no certificates, database, network, or external tools.
 
 ```sh
-set -eu
-cargo build --release --locked --example benchmark
-work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
-printf '%s\n' 'domain:örsa.de' > "$work/rules.txt"
-
-check_rule() {
-    hostname=$1
-    expected=$2
-    openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
-        -subj '/CN=fixture.example' -addext "subjectAltName=DNS:$hostname" \
-        -keyout "$work/key.pem" -outform DER -out "$work/host.der" \
-        > "$work/openssl.log" 2>&1 || { cat "$work/openssl.log" >&2; return 1; }
-    result=$(./target/release/examples/benchmark \
-        --rules "$work/rules.txt" --passes 1 "$work/host.der")
-    printf '%s: %s\n' "$hostname" "$result"
-    printf '%s\n' "$result" | grep -F "| $expected matches per pass |" >/dev/null
-}
-
-check_rule 'www.xn--rsa-rna.de' 1
-check_rule 'xn--rsa-rna.de.example' 0
+cargo build --release --locked
+./target/release/ct_rs --rules examples/rules.txt \
+  --expect-match www.example.net \
+  --expect-match '*.example.net' \
+  --expect-miss otherexample.net \
+  --expect-miss example.net.example
 ```
 
-A successful run with zero hits on an arbitrary live sample proves little about correctness. Use known-positive fixtures.
+Replace the example rules and hostnames with your own. Repeat `--expect-match`
+and `--expect-miss` for additional cases. Any failed expectation produces a
+nonzero exit status. Use `--check-host HOST` to print `MATCH` or `MISS` without
+an expectation. Quote wildcard names so the shell passes them literally.
+
+A zero hit count on an arbitrary live sample proves little about correctness.
+Start with known positives and near misses.
 
 ## Measure costs
 

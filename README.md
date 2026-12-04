@@ -69,6 +69,16 @@ line number before monitoring starts. IP addresses, address-and-port pairs,
 and CIDR ranges are skipped with a line-numbered warning, including in the
 benchmark.
 
+Test a filter offline with the same matcher used during monitoring.
+
+```sh
+./target/release/ct_rs -r examples/rules.txt \
+  --expect-match www.example.net --expect-miss otherexample.net
+```
+
+Repeat either flag to check more hostnames. A failed expectation exits with
+an error. Use `--check-host HOST` to print the result without an expectation.
+
 Use `-a -r rules.txt -d matches.sqlite` to rank individual rules by throughput,
 slowest first. The audit uses 1,000 recent hostnames from SQLite when available
 and collects a fresh live sample otherwise. Omit `-d` to sample live directly.

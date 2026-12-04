@@ -157,6 +157,15 @@ impl Rules {
         self.domains.is_empty() && self.literals.is_none() && self.regexes.is_empty()
     }
 
+    /// Validate and normalize a supplied hostname before applying the live matcher.
+    pub fn check_hostname(&self, host: &str) -> Result<bool> {
+        if let Some(name) = host.strip_prefix("*.") {
+            let ascii = hostname_rule(name)?;
+            return Ok(self.matches(&format!("*.{ascii}")));
+        }
+        Ok(self.matches(&hostname_rule(host)?))
+    }
+
     /// Match an ASCII-lowercase hostname without a terminal dot.
     pub fn matches(&self, host: &str) -> bool {
         if !self.domains.is_empty()
