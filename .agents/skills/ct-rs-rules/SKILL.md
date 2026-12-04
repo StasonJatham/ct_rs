@@ -1,11 +1,26 @@
 ---
 name: ct-rs-rules
-description: Write, validate, and benchmark ct_rs hostname filters, including Rust regexes, domain boundaries, and internationalized hostnames. Use when adding or reviewing a rules file or diagnosing rule hits or throughput.
+description: Build and refine ct_rs hostname filters from intended matches, exclusions, and examples. Use when an agent needs to turn a hostname matching request into ready-to-use rules, then validate the filter and benchmark it when needed.
 ---
 
-# Write and validate ct_rs rules
+# Build ct_rs hostname filters
 
-Work from the ct_rs repository root. Start with [examples/rules.txt](../../../examples/rules.txt). Keep candidate rules in a separate file until their expected matches and misses pass.
+Turn the user's matching intent into copy-ready `rules.txt` lines. Work from
+the ct_rs repository root and use [examples/rules.txt](../../../examples/rules.txt)
+for syntax examples. Keep candidate rules separate until their checks pass.
+
+1. Identify what the filter should catch and which look-alikes it should leave
+   out. Decide whether the match applies to a substring, a complete label, or a
+   domain suffix. Use the user's examples to infer intent and state any scope
+   assumption that changes the result.
+2. Build the smallest rule set that covers that intent. Prefer the literal or
+   domain form whenever it expresses the requirement. Use regex for structure
+   such as label boundaries, alternatives, numeric suffixes, or wildcard policy.
+   When refining an existing filter, check whether another rule already matches
+   any proposed exclusion.
+3. Check expected matches and near misses, then deliver the exact rule lines.
+   Explain any remaining boundary or limitation that matters to the user.
+   Benchmark when throughput is part of the task or a measured hotspot warrants it.
 
 ## Choose a rule type
 
