@@ -1,0 +1,22 @@
+# Copy this file to rules.txt and edit it while ct_rs is running.
+# Use one rule per line. Blank lines and lines starting with # are ignored.
+# A hostname matches if any rule matches.
+
+# Literal substrings are ASCII case-insensitive.
+login
+webmail
+
+# Match a domain and its subdomains on DNS label boundaries.
+# Replace these reserved example domains with the ones you want to monitor.
+domain:example.com
+domain:example.net
+
+# Regexes run on lowercase hostnames and can see a leading wildcard.
+# Match a complete hostname label anywhere in a name.
+re:(^|\.)(admin|sso|vpn)(\.|$)
+
+# Match a numbered edge hostname at the start of the name.
+re:^edge[0-9]+\.
+
+# Match wildcard certificate names under example.org.
+re:^\*\.(?:[a-z0-9-]+\.)*example\.org$

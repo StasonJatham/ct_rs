@@ -12,7 +12,7 @@ JSON Lines or save them to SQLite.
 
 ```sh
 cargo build --release --locked
-cp rules.example.txt rules.txt
+cp examples/rules.txt rules.txt
 ./target/release/ct_rs -r rules.txt
 ```
 
