@@ -1,18 +1,82 @@
 use crate::audit;
 use anyhow::{Context, Result};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Serialize;
 use std::{
     collections::VecDeque,
-    fs::{File, OpenOptions},
+    fs::{self, File, OpenOptions},
     io::{BufWriter, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 pub struct Match {
     pub index: u64,
     pub hosts: Vec<String>,
     pub cert_sha256: Option<[u8; 32]>,
+}
+
+const OBSERVATIONS_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS observations (
+         cert_sha256 BLOB NOT NULL CHECK (length(cert_sha256) = 32),
+         host TEXT NOT NULL,
+         created INTEGER NOT NULL DEFAULT (unixepoch()),
+         PRIMARY KEY (host, cert_sha256)
+     ) WITHOUT ROWID, STRICT;";
+
+fn migrate_observations(db: &mut Connection, path: &Path) -> Result<()> {
+    let append_only: Option<bool> = db
+        .query_row(
+            "SELECT wr = 0 FROM pragma_table_list WHERE schema = 'main' AND name = 'observations'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if append_only != Some(true) {
+        return Ok(());
+    }
+
+    // Hold off writers while a second connection snapshots the old data.
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let timestamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let mut backup_path = path.as_os_str().to_os_string();
+    backup_path.push(format!(".before-distinct-{timestamp}.sqlite"));
+    let backup_path = PathBuf::from(backup_path);
+    let backup = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&backup_path)
+        .with_context(|| format!("create SQLite migration backup {}", backup_path.display()))?;
+    backup.set_permissions(fs::metadata(path)?.permissions())?;
+    Connection::open(path)?
+        .execute(
+            "VACUUM main INTO ?1",
+            [backup_path
+                .to_str()
+                .context("SQLite backup path is not UTF-8")?],
+        )
+        .with_context(|| {
+            format!(
+                "back up append-only observations to {}",
+                backup_path.display()
+            )
+        })?;
+    backup.sync_all()?;
+
+    tx.execute_batch("ALTER TABLE observations RENAME TO observations_append_only;")?;
+    tx.execute_batch(OBSERVATIONS_SCHEMA)?;
+    tx.execute_batch(
+        "INSERT INTO observations (cert_sha256, host, created)
+         SELECT cert_sha256, host, min(created)
+         FROM observations_append_only
+         GROUP BY host, cert_sha256;
+         DROP TABLE observations_append_only;",
+    )?;
+    tx.commit()?;
+    eprintln!(
+        "Migrated SQLite observations to distinct certificate and hostname pairs. Backup: {}",
+        backup_path.display()
+    );
+    Ok(())
 }
 
 pub struct Output {
@@ -30,8 +94,9 @@ impl Output {
                 audit: None,
             });
         };
-        let database = Connection::open(&path)?;
-        let mut lock_path = path.canonicalize()?.into_os_string();
+        let mut database = Connection::open(&path)?;
+        let path = path.canonicalize()?;
+        let mut lock_path = path.as_os_str().to_os_string();
         lock_path.push(".monitor-lock");
         let lock = OpenOptions::new()
             .create(true)
@@ -46,15 +111,12 @@ impl Output {
              CREATE TABLE IF NOT EXISTS positions (
                  log TEXT PRIMARY KEY, next_index INTEGER NOT NULL
              );
-             CREATE TABLE IF NOT EXISTS observations (
-                 cert_sha256 BLOB NOT NULL CHECK (length(cert_sha256) = 32),
-                 host TEXT NOT NULL,
-                 created INTEGER NOT NULL DEFAULT (unixepoch())
-             ) STRICT;
              CREATE TABLE IF NOT EXISTS audit_samples (
                  sequence INTEGER PRIMARY KEY, hosts TEXT NOT NULL
              );",
         )?;
+        migrate_observations(&mut database, &path)?;
+        database.execute_batch(OBSERVATIONS_SCHEMA)?;
         Ok(Self {
             database: Some(database),
             _lock: Some(lock),
@@ -105,7 +167,8 @@ impl Output {
             let tx = db.transaction()?;
             if !matches.is_empty() {
                 let mut insert = tx.prepare_cached(
-                    "INSERT INTO observations (cert_sha256, host) VALUES (?1, ?2)",
+                    "INSERT INTO observations (cert_sha256, host) VALUES (?1, ?2)
+                     ON CONFLICT(host, cert_sha256) DO NOTHING",
                 )?;
                 for entry in matches {
                     let hash = entry
@@ -233,66 +296,65 @@ mod tests {
     }
 
     #[test]
-    fn observations_append_repeated_hosts_and_hashes_after_reopening_a_legacy_database() {
+    fn migration_keeps_earliest_sighting_and_preserves_a_backup() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("matches.sqlite");
         {
             let legacy = Connection::open(&db_path).unwrap();
             legacy
                 .execute_batch(
-                    r#"CREATE TABLE matches (
-                     log TEXT NOT NULL, entry_index INTEGER NOT NULL,
-                     hosts TEXT NOT NULL, certificate_der BLOB,
-                     PRIMARY KEY (log, entry_index)
-                 ) WITHOUT ROWID;
-                 INSERT INTO matches VALUES ('legacy', 3, '["legacy.example"]', NULL);"#,
+                    "CREATE TABLE observations (cert_sha256 BLOB, host TEXT, created INTEGER);
+                 INSERT INTO observations VALUES (zeroblob(32), 'api.example.org', 30);
+                 INSERT INTO observations VALUES (zeroblob(32), 'api.example.org', 10);",
                 )
                 .unwrap();
         }
-        let entry = |index| Match {
+
+        let mut output = Output::open(Some(db_path.clone())).unwrap();
+        let entry = |index, hash| Match {
             index,
             hosts: vec!["*.example.org".into(), "api.example.org".into()],
-            cert_sha256: Some([7; 32]),
+            cert_sha256: Some([hash; 32]),
         };
-        {
-            let mut output = Output::open(Some(db_path.clone())).unwrap();
-            output
-                .save("log-a", 1, &[entry(0)], VecDeque::new())
-                .unwrap();
-        }
-        let mut output = Output::open(Some(db_path.clone())).unwrap();
         output
-            .save("log-a", 2, &[entry(1)], VecDeque::new())
+            .save("log-a", 1, &[entry(0, 0)], VecDeque::new())
             .unwrap();
         output
-            .save("log-b", 1, &[entry(0)], VecDeque::new())
+            .save("log-b", 2, &[entry(0, 0), entry(1, 1)], VecDeque::new())
             .unwrap();
+        drop(output);
+
+        let reopened = Output::open(Some(db_path.clone())).unwrap();
+        assert_eq!(reopened.position("log-b").unwrap(), Some(2));
         let db = Connection::open(db_path).unwrap();
-        let mut query = db
-            .prepare("SELECT host, cert_sha256, created FROM observations ORDER BY rowid")
-            .unwrap();
-        let rows: Vec<_> = query
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, Vec<u8>>(1)?,
-                    row.get::<_, i64>(2)?,
-                ))
-            })
+        let rows: Vec<(String, Vec<u8>, i64)> = db
+            .prepare(
+                "SELECT host, cert_sha256, created FROM observations ORDER BY cert_sha256, host",
+            )
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
             .unwrap()
             .collect::<rusqlite::Result<_>>()
             .unwrap();
-        assert_eq!(rows.len(), 6);
-        for (pair, row) in rows.iter().enumerate() {
-            assert_eq!(row.0, ["*.example.org", "api.example.org"][pair % 2]);
-            assert_eq!(row.1, [7; 32]);
-            assert!(row.2 > 0);
-        }
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[1], ("api.example.org".into(), vec![0; 32], 10));
+        assert_eq!(rows[3].0, "api.example.org");
+        assert_eq!(rows[3].1, [1; 32]);
+        assert!(rows[3].2 > 10);
+
+        let backups: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.to_string_lossy().contains(".before-distinct-"))
+            .collect();
+        assert_eq!(backups.len(), 1);
+        let backup = Connection::open(&backups[0]).unwrap();
         assert_eq!(
-            db.query_row("SELECT count(*) FROM matches", [], |row| row
-                .get::<_, i64>(0))
+            backup
+                .query_row("SELECT count(*) FROM observations", [], |row| row
+                    .get::<_, i64>(0))
                 .unwrap(),
-            1
+            2
         );
     }
 

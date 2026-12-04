@@ -165,7 +165,7 @@ type Observation = (String, Vec<u8>, i64);
 fn observations(dir: &Path) -> Vec<Observation> {
     let db = Connection::open(dir.join("test.sqlite")).unwrap();
     let mut statement = db
-        .prepare("SELECT host, cert_sha256, created FROM observations ORDER BY rowid")
+        .prepare("SELECT host, cert_sha256, created FROM observations ORDER BY host, cert_sha256")
         .unwrap();
     statement
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
@@ -253,7 +253,11 @@ fn legacy_short_pages_recover_and_reload_without_replaying_saved_matches() {
             vec![]
         } else {
             // The server deliberately returns one entry even when many were requested.
-            vec![legacy_entry(if start == 4 { b"invalid DER" } else { CERT })]
+            vec![match start {
+                4 => legacy_entry(b"invalid DER"),
+                6 => legacy_entry(&indexed_certificate(start)),
+                _ => legacy_entry(CERT),
+            }]
         };
         (200, json!({"entries": entries}).to_string().into_bytes())
     });
@@ -270,11 +274,7 @@ fn legacy_short_pages_recover_and_reload_without_replaying_saved_matches() {
     stage.store(6, SeqCst);
     monitor.wait(|| (position(dir.path(), &server.url) == Some(6)).then_some(()));
     let first = observations(dir.path());
-    assert_eq!(
-        observed_hosts(dir.path()),
-        ["login.example.net", "login.example.net"]
-    );
-    assert_eq!(first[0].1, first[1].1);
+    assert_eq!(observed_hosts(dir.path()), ["login.example.net"]);
     let hash: String = first[0]
         .1
         .iter()
@@ -284,7 +284,7 @@ fn legacy_short_pages_recover_and_reload_without_replaying_saved_matches() {
         hash,
         "482e489d15e523f32a3585191d1b82cdbae501fa87391e3acbbdb3584f48c4f0"
     );
-    assert!(first.iter().all(|row| row.2 > 0));
+    assert!(first[0].2 > 0);
     assert!(gaps.load(SeqCst) >= 2);
     assert!(monitor.log().contains("publication pending"));
     assert!(monitor.log().contains("unparseable certificates"));
@@ -297,7 +297,10 @@ fn legacy_short_pages_recover_and_reload_without_replaying_saved_matches() {
     }
     stage.store(7, SeqCst);
     monitor.wait(|| (position(dir.path(), &server.url) == Some(7)).then_some(()));
-    assert_eq!(observed_hosts(dir.path())[2], "login.example.net");
+    assert_eq!(
+        observed_hosts(dir.path()),
+        ["h0006.example.net", "login.example.net"]
+    );
 
     fs::write(&rules, "domain:örsa.de\n").unwrap();
     while !monitor.log().contains("reloaded rules.txt") {
@@ -306,7 +309,10 @@ fn legacy_short_pages_recover_and_reload_without_replaying_saved_matches() {
     }
     stage.store(8, SeqCst);
     monitor.wait(|| (position(dir.path(), &server.url) == Some(8)).then_some(()));
-    assert_eq!(observed_hosts(dir.path())[3], "*.xn--rsa-rna.de");
+    assert_eq!(
+        observed_hosts(dir.path()),
+        ["*.xn--rsa-rna.de", "h0006.example.net", "login.example.net"]
+    );
     drop(monitor);
 
     // Restart below the saved head and then recover. The committed index stays unique.
@@ -333,14 +339,16 @@ fn legacy_short_pages_recover_and_reload_without_replaying_saved_matches() {
     resumed.wait(|| (position(dir.path(), &server.url) == Some(9)).then_some(()));
     assert_eq!(
         observed_hosts(dir.path()),
-        [
-            "login.example.net",
-            "login.example.net",
-            "login.example.net",
-            "*.xn--rsa-rna.de",
-            "*.xn--rsa-rna.de"
-        ],
+        ["*.xn--rsa-rna.de", "h0006.example.net", "login.example.net"]
     );
+    let db = Connection::open(dir.path().join("test.sqlite")).unwrap();
+    // Five valid entries with four DNS names each reached the audit sampler.
+    let sampled: i64 = db
+        .query_row("SELECT max(sequence) FROM audit_samples", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(sampled, 20);
 }
 
 #[test]
