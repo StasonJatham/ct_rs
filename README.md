@@ -116,3 +116,10 @@ cargo run --release --locked --example benchmark -- --rules rules.txt
 ```
 
 [Original comparison harness](https://github.com/StasonJatham/ct_rs/tree/029f060292f1a59bf1af9cdcff09f61473bc0fec/benchmarks) · [Cert Spotter revision](https://github.com/SSLMate/certspotter/tree/0c644cfecc86253cd48255db76cf6abd8e989509)
+
+## Contributing
+
+[Open an issue](https://github.com/StasonJatham/ct_rs/issues/new/choose) to report
+a bug or suggest a feature. For a pull request, describe the change and how you
+verified it. Include the benchmark command and results if the change claims a
+performance improvement.

@@ -1,0 +1,37 @@
+name: Bug report
+description: Report a crash, incorrect match, or unexpected behavior in ct_rs.
+title: "[Bug] "
+body:
+  - type: textarea
+    id: behavior
+    attributes:
+      label: What happened?
+      description: Describe what you observed and what you expected.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Include the command, minimal rules, and a sample hostname if relevant. Redact secrets and private data.
+      placeholder: |
+        Command:
+        Minimal rules or input:
+        Expected result:
+        Actual result:
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Version and environment
+      description: Include ct_rs --version (or the commit), OS, and architecture.
+      placeholder: ct_rs 0.1.0 at abc1234, macOS arm64
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Relevant diagnostics
+      description: If this involves a CT source, include the public log URL and relevant lines from `-D monitor.log`. Redact private data.
+      render: text
