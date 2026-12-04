@@ -10,11 +10,21 @@ fn main() -> Result<()> {
     );
     let rules = Rules::compile(&fs::read_to_string(&args[0])?)?;
     let iterations: usize = args[1].parse()?;
-    let expected_hits: usize = args[2].parse()?;
     let corpus: Vec<_> = args[3..]
         .iter()
         .map(fs::read)
         .collect::<std::io::Result<_>>()?;
+    if args[2] == "check" {
+        let flags: String = corpus
+            .iter()
+            .map(|der| {
+                matching_hosts(der, &rules).map(|hosts| if hosts.is_empty() { '0' } else { '1' })
+            })
+            .collect::<Result<_>>()?;
+        println!("{flags}");
+        return Ok(());
+    }
+    let expected_hits: usize = args[2].parse()?;
     let scan = |iterations| -> Result<usize> {
         let mut hits = 0;
         for der in corpus.iter().cycle().take(iterations) {

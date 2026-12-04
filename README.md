@@ -30,25 +30,33 @@ Use `--log URL` or `--tiled-log URL` to select endpoints. For an explicitly
 selected log, use `--poll-ms 100` where operator limits allow it.
 Run `ct_rs --help` for the other options.
 
-## Compared with Cert Spotter
+## Benchmark on public CT data
 
-For DNS name monitoring, `ct_rs` offers live rule edits, hostname-only output
-by default, and faster parsing and matching on the benchmark below.
+| 500 domain suffix rules | Entries/s |
+| --- | ---: |
+| ct_rs | **634,506** |
+| Cert Spotter | **73,910** |
+| Speedup | **8.58×** |
 
-| Domain rules | ct_rs certs/s | Cert Spotter certs/s | Speedup |
-| ---: | ---: | ---: | ---: |
-| 100 | 657,130 | 107,917 | 6.09× |
-| 500 | 676,721 | 40,982 | 16.51× |
-| 1,000 | 723,763 | 28,579 | 25.32× |
+Both programs agreed on all 3,840 entries from five public CT logs, including
+484 matches. The 500 rules came from separate public CT tiles. These are
+single-threaded medians of five runs of 384,000 scans on an Apple M4
+(Rust 1.96.0, Go 1.27.4). The benchmark times in-memory parsing and matching.
+Network I/O, output, and CT audit work are outside the timed section.
+[Cert Spotter revision](https://github.com/SSLMate/certspotter/tree/0c644cfecc86253cd48255db76cf6abd8e989509)
 
-Apple M4, single-threaded, median of five runs of 160,000 synthetic
-certificates with a 1-in-32 hit rate. The benchmark measures in-memory
-certificate parsing and domain matching. It excludes network I/O, storage,
-and cryptographic auditing. Cert Spotter also verifies signed tree heads
-and Merkle proofs. ct_rs is a hostname feed and omits those checks.
-[Cert Spotter benchmark revision](https://github.com/SSLMate/certspotter/tree/0c644cfecc86253cd48255db76cf6abd8e989509)
+### Why it is faster
+
+- **Less parsing and allocation.** For common v3 entries, ct_rs borrows DER
+  slices and streams X.509 extensions and DNS names. Cert Spotter builds
+  certificate metadata, including issuer, validity, and serial information.
+- **Fewer rule comparisons.** ct_rs checks DNS-label suffixes against a hash
+  set. Cert Spotter splits hostnames into labels and walks its watchlist,
+  applying its wildcard matching rules.
+
+Cert Spotter also verifies signed tree heads and Merkle proofs. ct_rs
+focuses on hostname monitoring and omits those checks.
 
 ```sh
 python3 benchmarks/run.py
-python3 benchmarks/loopback.py
 ```
