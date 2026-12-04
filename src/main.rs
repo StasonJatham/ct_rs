@@ -7,7 +7,11 @@ mod process_usage;
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use ct_rs::{logs::Log, retry::RetryPolicy, rules::Rules};
+use ct_rs::{
+    logs::Log,
+    retry::RetryPolicy,
+    rules::{Rules, skipped_ip_rules},
+};
 use output::Output;
 use reqwest::blocking::Client;
 use std::{
@@ -108,7 +112,14 @@ fn main() -> Result<()> {
         .map_or_else(|| initial.saturating_mul(32), Duration::from_millis);
     let retry = RetryPolicy::new(initial, maximum)?;
     let mut previous = fs::read_to_string(&args.rules).context("read initial rules file")?;
-    let compiled = Rules::compile(&previous)?;
+    let compiled = Rules::compile(&previous)
+        .with_context(|| format!("invalid rules file {}", args.rules.display()))?;
+    for (line, rule) in skipped_ip_rules(&previous) {
+        eprintln!(
+            "{}:{line}: skipped unsupported IP rule {rule:?}",
+            args.rules.display()
+        );
+    }
     let sqlite = args.db.is_some();
     if args.rule_audit {
         anyhow::ensure!(!compiled.is_empty(), "rule audit needs at least one rule");
@@ -239,6 +250,12 @@ fn main() -> Result<()> {
                     if source != previous {
                         match Rules::compile(&source) {
                             Ok(updated) => {
+                                for (line, rule) in skipped_ip_rules(&source) {
+                                    console::notice(format_args!(
+                                        "{}:{line}: skipped unsupported IP rule {rule:?}",
+                                        args.rules.display()
+                                    ));
+                                }
                                 *rules
                                     .write()
                                     .map_err(|_| anyhow::anyhow!("rules lock poisoned"))? =

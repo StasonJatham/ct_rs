@@ -60,6 +60,14 @@ Unicode literals such as `örsa.de` also match Punycode hostnames from CT.
 Use `domain:örsa.de` when you want DNS label boundaries. Regexes can match
 the Punycode or decoded Unicode form, including any leading wildcard.
 
+`domain:` accepts DNS hostname labels up to 63 ASCII characters after IDNA
+conversion, with up to 253 characters in the full name excluding the optional
+trailing dot. Labels allow letters, digits, and interior hyphens. Literal
+rules are substring filters. Invalid domain and regex rules report their
+line number before monitoring starts. IP addresses, address-and-port pairs,
+and CIDR ranges are skipped with a line-numbered warning, including in the
+benchmark.
+
 Use `-a -r rules.txt -d matches.sqlite` to rank individual rules by throughput,
 slowest first. The audit uses 1,000 recent hostnames from SQLite when available
 and collects a fresh live sample otherwise. Omit `-d` to sample live directly.

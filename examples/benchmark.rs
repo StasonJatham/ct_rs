@@ -3,7 +3,7 @@ use clap::Parser;
 use ct_rs::{
     certificate::matching_hosts,
     logs::{Log, TILE_SIZE},
-    rules::Rules,
+    rules::{Rules, skipped_ip_rules},
 };
 use reqwest::blocking::Client;
 use std::{
@@ -62,10 +62,18 @@ fn public_corpus() -> Result<Vec<Vec<u8>>> {
 
 fn main() -> Result<()> {
     let args = Args::parse();
-    let rules = Rules::compile(
-        &fs::read_to_string(&args.rules)
-            .with_context(|| format!("read {}", args.rules.display()))?,
-    )?;
+    let source = fs::read_to_string(&args.rules)
+        .with_context(|| format!("read {}", args.rules.display()))?;
+    let rules = Rules::compile(&source)
+        .with_context(|| format!("invalid rules file {}", args.rules.display()))?;
+    let mut skipped = 0;
+    for (line, rule) in skipped_ip_rules(&source) {
+        eprintln!(
+            "{}:{line}: skipped unsupported IP rule {rule:?}",
+            args.rules.display()
+        );
+        skipped += 1;
+    }
     let corpus = if args.certificates.is_empty() {
         public_corpus()?
     } else {
@@ -95,7 +103,7 @@ fn main() -> Result<()> {
         "match count changed during replay"
     );
     println!(
-        "{:.0} entries/s | {} rules | {} certificates | {} matches per pass | {} passes",
+        "{:.0} entries/s | {} rules | {} certificates | {} matches per pass | {} passes | {skipped} IP rules skipped",
         entries as f64 / seconds,
         rules.len(),
         corpus.len(),
