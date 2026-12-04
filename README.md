@@ -83,6 +83,24 @@ Use `-a -r rules.txt -d matches.sqlite` to rank individual rules by throughput,
 slowest first. The audit uses 1,000 recent hostnames from SQLite when available
 and collects a fresh live sample otherwise. Omit `-d` to sample live directly.
 
+## Input validation
+
+ct_rs validates typed JSON responses and CT binary framing before handing a
+batch to the matcher. It limits decoded bodies to 128 KiB for tree heads and
+checkpoints, 4 MiB for log lists, and 32 MiB for entry batches. A malformed
+batch leaves its cursor pending. Invalid DNS names are excluded from matching
+and output.
+
+Wildcard names retain a single leading `*.`. For example,
+`domain:example.org` matches `example.org`, `www.example.org`, and
+`*.example.org`. Regexes see the literal asterisk, so `re:^\*\.` matches
+wildcard names. The monitor reports the certificate name as written after
+normalization. A wildcard SAN does not enumerate subdomains.
+
+Structural validation checks the response format and certificate names.
+Cryptographic verification of signatures and Merkle proofs is outside the
+scope of ct_rs.
+
 ## Handling log failures
 
 ct_rs slows requests after HTTP 429s and honors `Retry-After`. Retry delays

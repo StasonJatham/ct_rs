@@ -75,20 +75,16 @@ pub fn matching_hosts(der: &[u8], rules: &Rules) -> Result<Vec<String>> {
 
 /// Apply a matcher to each normalized DNS name exposed by the certificate.
 pub fn matching_hosts_by(der: &[u8], mut matches: impl FnMut(&str) -> bool) -> Result<Vec<String>> {
-    if let Some(san) = borrowed_san(der)
-        && let Some(hosts) = matching_dns_hosts(san, &mut matches)?
-    {
-        return Ok(hosts);
+    if let Some(san) = borrowed_san(der) {
+        return matching_dns_hosts(san, &mut matches);
     }
     let (rest, cert) = X509CertificateParser::new()
         .with_deep_parse_extensions(false)
         .parse(der)
         .map_err(|error| anyhow::anyhow!("{error}"))?;
     ensure!(rest.is_empty(), "trailing certificate data");
-    if let Some(extension) = cert.get_extension_unique(&OID_X509_EXT_SUBJECT_ALT_NAME)?
-        && let Some(hosts) = matching_dns_hosts(extension.value, &mut matches)?
-    {
-        return Ok(hosts);
+    if let Some(extension) = cert.get_extension_unique(&OID_X509_EXT_SUBJECT_ALT_NAME)? {
+        return matching_dns_hosts(extension.value, &mut matches);
     }
     let mut hosts = Vec::new();
     for cn in cert
@@ -103,37 +99,106 @@ pub fn matching_hosts_by(der: &[u8], mut matches: impl FnMut(&str) -> bool) -> R
     Ok(hosts)
 }
 
-fn matching_dns_hosts(
-    san: &[u8],
-    matches: &mut impl FnMut(&str) -> bool,
-) -> Result<Option<Vec<String>>> {
+fn matching_dns_hosts(san: &[u8], matches: &mut impl FnMut(&str) -> bool) -> Result<Vec<String>> {
     let (rest, san) = Sequence::from_der(san).map_err(|error| anyhow::anyhow!("{error}"))?;
     ensure!(rest.is_empty(), "trailing SAN data");
     let mut names = san.content.as_ref();
-    let mut hosts = None;
+    ensure!(!names.is_empty(), "empty SAN sequence");
+    let mut hosts = Vec::new();
     while !names.is_empty() {
         let (rest, name) =
             GeneralName::from_der(names).map_err(|error| anyhow::anyhow!("{error}"))?;
         names = rest;
-        if let GeneralName::DNSName(host) = name {
-            add_host(host, matches, hosts.get_or_insert_with(Vec::new));
+        match name {
+            GeneralName::DNSName(host) => add_host(host, matches, &mut hosts),
+            GeneralName::Invalid(_, _) => anyhow::bail!("invalid X.509 SAN entry"),
+            _ => {}
         }
     }
-    if let Some(hosts) = &mut hosts {
-        hosts.sort_unstable();
-        hosts.dedup();
-    }
+    hosts.sort_unstable();
+    hosts.dedup();
     Ok(hosts)
 }
 
 fn add_host(host: &str, matches: &mut impl FnMut(&str) -> bool, hosts: &mut Vec<String>) {
-    let host = host.trim_end_matches('.');
-    let host = if host.bytes().any(|byte| byte.is_ascii_uppercase()) {
+    let host = host.strip_suffix('.').unwrap_or(host);
+    let name = host.strip_prefix("*.").unwrap_or(host);
+    if host.len() > 253 {
+        return;
+    }
+    let mut uppercase = false;
+    let mut all_numeric = true;
+    for label in name.split('.') {
+        if label.is_empty() || label.len() > 63 || label.starts_with('-') || label.ends_with('-') {
+            return;
+        }
+        for byte in label.bytes() {
+            match byte {
+                b'0'..=b'9' => {}
+                b'A'..=b'Z' => {
+                    uppercase = true;
+                    all_numeric = false;
+                }
+                b'a'..=b'z' | b'-' => all_numeric = false,
+                _ => return,
+            }
+        }
+        if label
+            .as_bytes()
+            .get(..4)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"xn--"))
+            && idna::domain_to_ascii(label).is_err()
+        {
+            return;
+        }
+    }
+    if all_numeric && name.parse::<std::net::Ipv4Addr>().is_ok() {
+        return;
+    }
+    let host = if uppercase {
         Cow::Owned(host.to_ascii_lowercase())
     } else {
         Cow::Borrowed(host)
     };
     if matches(&host) {
         hosts.push(host.into_owned());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_valid_dns_names_reach_the_matcher() {
+        let cases = [
+            ("*.XN--RSA-RNA.DE.", Some("*.xn--rsa-rna.de")),
+            ("WWW.Example.NET", Some("www.example.net")),
+            ("login*.example.net", None),
+            ("*.*.example.net", None),
+            ("service._tcp.example.net", None),
+            ("www.example.net..", None),
+            ("www..example.net", None),
+            ("xn--.example.net", None),
+            ("192.0.2.1", None),
+            ("a\n.example.net", None),
+            ("-a.example.net", None),
+            ("a-.example.net", None),
+            ("örsa.de", None), // DNS SANs carry ASCII A-labels.
+        ];
+        for (host, expected) in cases {
+            let mut called = false;
+            let mut output = Vec::new();
+            add_host(
+                host,
+                &mut |_| {
+                    called = true;
+                    true
+                },
+                &mut output,
+            );
+            assert_eq!(output.first().map(String::as_str), expected, "{host:?}");
+            assert_eq!(called, expected.is_some(), "{host:?}");
+        }
     }
 }

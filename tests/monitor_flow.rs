@@ -184,8 +184,25 @@ fn timestamped(der: &[u8]) -> Vec<u8> {
     [vec![0; 10], size[1..].to_vec(), der.to_vec(), vec![0; 2]].concat()
 }
 
+fn tree_head(size: usize) -> serde_json::Value {
+    json!({
+        "tree_size": size,
+        "timestamp": 1,
+        "sha256_root_hash": STANDARD.encode([0; 32]),
+        "tree_head_signature": STANDARD.encode([4, 3, 0, 1, 0]),
+    })
+}
+
+fn checkpoint(size: usize) -> String {
+    let signature = STANDARD.encode([vec![0; 12], vec![4, 3, 0, 1, 0]].concat());
+    format!(
+        "fixture.example\n{size}\n{}\n\n— fixture.example {signature}\n",
+        STANDARD.encode([0; 32])
+    )
+}
+
 fn legacy_entry(der: &[u8]) -> serde_json::Value {
-    json!({ "leaf_input": STANDARD.encode([vec![0; 2], timestamped(der)].concat()), "extra_data": "" })
+    json!({ "leaf_input": STANDARD.encode([vec![0; 2], timestamped(der)].concat()), "extra_data": "AAAA" })
 }
 
 #[test]
@@ -198,7 +215,7 @@ fn legacy_short_pages_recover_and_reload_without_replaying_saved_matches() {
         if path == "/ct/v1/get-sth" {
             return (
                 200,
-                json!({"tree_size":state.load(SeqCst).min(9)})
+                tree_head(state.load(SeqCst).min(9))
                     .to_string()
                     .into_bytes(),
             );
@@ -312,10 +329,7 @@ fn static_tile_fallback_obeys_checkpoint_boundary_and_reports_pending_gap() {
     let gap = seen_gap.clone();
     let tile_entry = [timestamped(CERT), vec![0; 2]].concat();
     let server = Server::new(move |path| match path {
-        "/checkpoint" => (
-            200,
-            format!("fixture\n{}\n", tree_size.load(SeqCst)).into_bytes(),
-        ),
+        "/checkpoint" => (200, checkpoint(tree_size.load(SeqCst)).into_bytes()),
         "/tile/data/000.p/4" | "/tile/data/000.p/5" => (404, vec![]),
         "/tile/data/000" if tile_published.load(SeqCst) => (200, tile_entry.repeat(256)),
         "/tile/data/000" => {
@@ -365,12 +379,7 @@ fn discovery_filters_rosters_and_keeps_last_snapshot_during_outage() {
     // Absolute fixture URLs can be reconstructed from a separately bound upstream.
     let upstream = Server::new(move |path| {
         if path == "/primary/ct/v1/get-sth" {
-            return (
-                200,
-                json!({"tree_size":state.load(SeqCst)})
-                    .to_string()
-                    .into_bytes(),
-            );
+            return (200, tree_head(state.load(SeqCst)).to_string().into_bytes());
         }
         if path.starts_with("/primary/ct/v1/get-entries?") {
             return (
@@ -450,7 +459,7 @@ fn json_lines_omit_der_and_preserve_host_order_and_indices() {
     let state = head.clone();
     let server = Server::new(move |path| {
         let response = if path == "/ct/v1/get-sth" {
-            json!({"tree_size":state.load(SeqCst)})
+            tree_head(state.load(SeqCst))
         } else {
             json!({"entries":[legacy_entry(CERT)]})
         };
@@ -510,7 +519,7 @@ fn rule_audit_falls_back_to_live_and_prefers_a_complete_saved_sample() {
     let server = Server::new(move |path| {
         let response = if path == "/ct/v1/get-sth" {
             let count = checkpoint.fetch_add(1, SeqCst);
-            json!({"tree_size":if count == 0 { 0 } else { 350 }})
+            tree_head(if count == 0 { 0 } else { 350 })
         } else {
             entry_requests.fetch_add(1, SeqCst);
             let (_, range) = path.split_once("start=").unwrap();
@@ -640,12 +649,7 @@ fn parallel_catchup_cannot_commit_a_later_window_across_an_earlier_gap() {
     let later_window = later_seen.clone();
     let server = Server::new(move |path| {
         if path == "/ct/v1/get-sth" {
-            return (
-                200,
-                json!({"tree_size":state.load(SeqCst)})
-                    .to_string()
-                    .into_bytes(),
-            );
+            return (200, tree_head(state.load(SeqCst)).to_string().into_bytes());
         }
         let count = if path == "/ct/v1/get-entries?start=0&end=255" {
             if first_window.load(SeqCst) { 256 } else { 0 }
@@ -686,4 +690,104 @@ fn parallel_catchup_cannot_commit_a_later_window_across_an_earlier_gap() {
     monitor.wait(|| (position(dir.path(), &server.url) == Some(512)).then_some(()));
     let indices: Vec<_> = matches(dir.path()).iter().map(|row| row.0).collect();
     assert_eq!(indices, (0..512).collect::<Vec<_>>());
+}
+
+#[test]
+fn rejects_bad_heads_and_whole_pages_before_visiting_any_record() {
+    use ct_rs::logs::Log;
+    use reqwest::blocking::Client;
+
+    let leaf = legacy_entry(CERT);
+    let mut tile = [timestamped(CERT), vec![0; 2]].concat().repeat(2);
+    tile.pop(); // A valid first record followed by an incomplete second record.
+    let server = Server::new(move |path| match path {
+        "/legacy/ct/v1/get-sth" => (200, br#"{"tree_size":123}"#.to_vec()),
+        "/static/checkpoint" => (200, b"example.net\n123\nnot-a-root\n".to_vec()),
+        "/static/tile/data/000.p/2" => (200, tile.clone()),
+        "/legacy/ct/v1/get-entries?start=0&end=1" => (
+            200,
+            json!({"entries": [leaf, {"leaf_input": leaf["leaf_input"], "extra_data": "AAAB"}]})
+                .to_string()
+                .into_bytes(),
+        ),
+        "/legacy/ct/v1/get-entries?start=0&end=255" => (
+            200,
+            json!({"entries": vec![leaf.clone(); 257]})
+                .to_string()
+                .into_bytes(),
+        ),
+        _ => (404, vec![]),
+    });
+    let client = Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap();
+    let legacy = Log::new(&format!("{}legacy", server.url), false);
+    let static_log = Log::new(&format!("{}static", server.url), true);
+
+    assert!(format!("{:#}", legacy.head(&client).unwrap_err()).contains("timestamp"));
+    assert!(format!("{:#}", static_log.head(&client).unwrap_err()).contains("signature separator"));
+    for (log, size, error) in [
+        (&static_log, 2, "truncated CT entry"),
+        (&legacy, 2, "truncated CT entry"),
+        (&legacy, 256, "exceeds 256 entries"),
+    ] {
+        let result = log.batch(&client, 0, size, |_, _| {
+            panic!("malformed page emitted a record")
+        });
+        assert!(format!("{:#}", result.unwrap_err()).contains(error));
+    }
+}
+
+#[test]
+fn response_limits_apply_to_content_length_chunked_and_gzip_bodies() {
+    use ct_rs::logs::bounded_body;
+    use reqwest::blocking::Client;
+
+    let plain = b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nhelloworld";
+    let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n5\r\nworld\r\n0\r\n\r\n";
+    // The compressed response is below the limit, but expands past it.
+    let gzip = [
+        31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 115, 116, 28, 5, 163, 96, 20, 140, 84, 0, 0, 26, 251,
+        55, 183, 0, 4, 0, 0,
+    ];
+    let compressed = [
+        format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Encoding: gzip\r\nConnection: close\r\n\r\n", gzip.len()).into_bytes(),
+        gzip.to_vec(),
+    ].concat();
+
+    let client = Client::builder()
+        .no_proxy()
+        .gzip(true)
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap();
+    for (response, limit, declared) in [
+        (plain.as_slice(), 8, Some(10)),
+        (chunked.as_slice(), 8, None),
+        (compressed.as_slice(), 64, None),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let response = response.to_vec();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut lines = BufReader::new(&socket).lines().map_while(Result::ok);
+            assert!(lines.any(|header| header.is_empty()));
+            socket.write_all(&response).unwrap();
+        });
+        let response = client.get(format!("http://{address}/")).send().unwrap();
+        assert_eq!(response.content_length(), declared);
+        assert!(
+            bounded_body(response, limit)
+                .unwrap_err()
+                .to_string()
+                .contains(&format!("exceeds {limit} bytes"))
+        );
+        server.join().unwrap();
+    }
 }

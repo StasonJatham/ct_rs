@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use ct_rs::logs::Log;
+use ct_rs::logs::{Log, bounded_body};
 use reqwest::{Url, blocking::Client};
 use serde::Deserialize;
 use std::{collections::HashSet, sync::mpsc::SyncSender, thread, time::Duration};
@@ -27,19 +27,34 @@ struct ListEntry {
     log_id: Option<String>,
     url: Option<String>,
     monitoring_url: Option<String>,
-    state: Option<serde_json::Value>,
+    state: Option<LogState>,
+}
+
+#[derive(Deserialize)]
+struct LogState {
+    usable: Option<StateDetails>,
+    qualified: Option<StateDetails>,
+}
+
+#[derive(Deserialize)]
+struct StateDetails {
+    #[serde(rename = "timestamp")]
+    _timestamp: Option<String>,
 }
 
 fn fetch(client: &Client, url: &str) -> Result<Vec<(Option<String>, Log)>> {
-    let list: LogList = client.get(url).send()?.error_for_status()?.json()?;
+    let response = client.get(url).send()?.error_for_status()?;
+    let body = bounded_body(response, 4 * 1024 * 1024)?;
+    let list: LogList = serde_json::from_slice(&body).context("invalid CT log list JSON")?;
     Ok(list
         .operators
         .into_iter()
         .flat_map(|operator| operator.logs.into_iter().chain(operator.tiled_logs))
         .filter(|entry| {
-            entry.state.as_ref().is_some_and(|state| {
-                state.get("usable").is_some() || state.get("qualified").is_some()
-            })
+            entry
+                .state
+                .as_ref()
+                .is_some_and(|state| state.usable.is_some() || state.qualified.is_some())
         })
         .filter_map(|entry| {
             let tiled = entry.monitoring_url.is_some();

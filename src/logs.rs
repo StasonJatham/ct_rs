@@ -1,15 +1,26 @@
-use crate::retry::{Backoff, RetryPolicy};
-use anyhow::{Context, Result, bail, ensure};
+use crate::{
+    retry::{Backoff, RetryPolicy},
+    wire::{
+        Entry, TreeHead, certificate, certificate_chain, checkpoint_size, take, timestamped_entry,
+        vector,
+    },
+};
+use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use reqwest::{
     StatusCode, Url,
     blocking::{Client, Response},
     header::RETRY_AFTER,
 };
-use serde::Deserialize;
+use serde::{
+    Deserialize, Deserializer,
+    de::{self, SeqAccess, Visitor},
+};
 use std::{
+    borrow::Cow,
     collections::HashMap,
     fmt,
+    io::Read,
     sync::{Arc, Mutex, OnceLock, Weak},
     thread,
     time::{Duration, Instant, SystemTime},
@@ -149,20 +160,69 @@ pub struct Log {
     checkpoint_timeout: Option<Duration>,
 }
 
-#[derive(Deserialize)]
-struct TreeHead {
-    tree_size: u64,
+const MAX_HEAD_BODY: usize = 128 * 1024;
+const MAX_BATCH_BODY: usize = 32 * 1024 * 1024;
+
+/// Bound the decoded HTTP body, including when it is chunked or compressed.
+pub fn bounded_body(response: Response, limit: usize) -> Result<Vec<u8>> {
+    let url = response.url().clone();
+    let declared_size = response.content_length().unwrap_or(0);
+    ensure!(
+        declared_size <= limit as u64,
+        "CT response from {url} exceeds {limit} bytes"
+    );
+    let mut body = Vec::with_capacity((declared_size as usize).min(64 * 1024));
+    response
+        .take((limit as u64).saturating_add(1))
+        .read_to_end(&mut body)
+        .with_context(|| format!("read CT response from {url}"))?;
+    ensure!(
+        body.len() <= limit,
+        "CT response from {url} exceeds {limit} bytes"
+    );
+    Ok(body)
 }
 
 #[derive(Deserialize)]
-struct LegacyBatch {
-    entries: Vec<LegacyEntry>,
+struct LegacyBatch<'a> {
+    #[serde(borrow, deserialize_with = "legacy_entries")]
+    entries: Vec<LegacyEntry<'a>>,
 }
 
 #[derive(Deserialize)]
-struct LegacyEntry {
-    leaf_input: String,
-    extra_data: String,
+struct LegacyEntry<'a> {
+    #[serde(borrow)]
+    leaf_input: Cow<'a, str>,
+    #[serde(borrow)]
+    extra_data: Cow<'a, str>,
+}
+
+fn legacy_entries<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<LegacyEntry<'de>>, D::Error> {
+    struct Entries;
+    impl<'de> Visitor<'de> for Entries {
+        type Value = Vec<LegacyEntry<'de>>;
+
+        fn expecting(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(out, "an array of at most {TILE_SIZE} CT entries")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut entries = Vec::new();
+            while entries.len() < TILE_SIZE as usize {
+                match seq.next_element()? {
+                    Some(entry) => entries.push(entry),
+                    None => return Ok(entries),
+                }
+            }
+            if seq.next_element::<de::IgnoredAny>()?.is_some() {
+                return Err(de::Error::custom("CT page exceeds 256 entries"));
+            }
+            Ok(entries)
+        }
+    }
+    deserializer.deserialize_seq(Entries)
 }
 
 impl Log {
@@ -340,22 +400,21 @@ impl Log {
     }
 
     pub fn head(&self, client: &Client) -> Result<u64> {
-        if self.tiled {
-            let body = self
-                .get(client, format!("{}checkpoint", self.url), true)?
-                .error_for_status()?
-                .text()?;
-            Ok(body
-                .lines()
-                .nth(1)
-                .context("missing checkpoint size")?
-                .parse()?)
+        let endpoint = if self.tiled {
+            "checkpoint"
         } else {
-            let head: TreeHead = self
-                .get(client, format!("{}ct/v1/get-sth", self.url), true)?
-                .error_for_status()?
-                .json()?;
-            Ok(head.tree_size)
+            "ct/v1/get-sth"
+        };
+        let response = self
+            .get(client, format!("{}{endpoint}", self.url), true)?
+            .error_for_status()?;
+        let body = bounded_body(response, MAX_HEAD_BODY)?;
+        if self.tiled {
+            checkpoint_size(&body)
+        } else {
+            serde_json::from_slice::<TreeHead>(&body)
+                .context("invalid CT tree head JSON")?
+                .size()
         }
     }
 
@@ -388,27 +447,32 @@ impl Log {
                     (partial.error_for_status()?, width)
                 }
             };
-            let bytes = response.bytes()?;
-            let mut input = bytes.as_ref();
-            for index in 0..count {
-                let (der, precert) = timestamped_entry(&mut input)?;
-                let der = if precert { vector(&mut input, 3)? } else { der };
+            let bytes = bounded_body(response, MAX_BATCH_BODY)?;
+            let mut input = bytes.as_slice();
+            let mut records = [&[][..]; TILE_SIZE as usize];
+            for record in records.iter_mut().take(count as usize) {
+                *record = match timestamped_entry(&mut input)? {
+                    Entry::Certificate(der) => der,
+                    Entry::Precertificate => certificate(&mut input)?,
+                };
                 let chain = vector(&mut input, 2)?;
                 ensure!(chain.len() % 32 == 0, "invalid tile chain length");
-                if (offset..width).contains(&index) {
-                    visit(start + index - offset, der);
-                }
             }
             ensure!(input.is_empty(), "trailing tile data");
-            Ok(start + width - offset)
+            for (relative, der) in records[offset as usize..width as usize].iter().enumerate() {
+                visit(start + relative as u64, der);
+            }
+            Ok(start + (width - offset))
         } else {
             let end = start + (head - start).min(TILE_SIZE) - 1;
-            let batch: LegacyBatch = entry_response(self.get(
+            let response = entry_response(self.get(
                 client,
                 format!("{}ct/v1/get-entries?start={start}&end={end}", self.url),
                 false,
-            )?)?
-            .json()?;
+            )?)?;
+            let body = bounded_body(response, MAX_BATCH_BODY)?;
+            let batch: LegacyBatch<'_> =
+                serde_json::from_slice(&body).context("invalid CT entries JSON")?;
             let count = batch.entries.len() as u64;
             if count == 0 {
                 return Err(PublicationGap("empty get-entries page").into());
@@ -417,19 +481,38 @@ impl Log {
                 count <= end - start + 1,
                 "invalid get-entries count {count} for {start}..={end}"
             );
-            for (offset, entry) in batch.entries.into_iter().enumerate() {
-                let leaf = STANDARD.decode(entry.leaf_input)?;
+            let mut entries = Vec::with_capacity(count as usize);
+            let mut extra = Vec::new();
+            for entry in batch.entries {
+                let leaf = STANDARD
+                    .decode(entry.leaf_input.as_bytes())
+                    .context("invalid CT leaf base64")?;
                 let mut input = leaf.as_slice();
                 ensure!(take(&mut input, 2)? == [0, 0], "unsupported CT leaf type");
-                let (der, precert) = timestamped_entry(&mut input)?;
+                let record = timestamped_entry(&mut input)?;
                 ensure!(input.is_empty(), "trailing CT leaf data");
-                let index = start + offset as u64;
-                if precert {
-                    let extra = STANDARD.decode(entry.extra_data)?;
-                    visit(index, vector(&mut extra.as_slice(), 3)?);
-                } else {
-                    visit(index, der);
-                }
+                extra.clear();
+                STANDARD
+                    .decode_vec(entry.extra_data.as_bytes(), &mut extra)
+                    .context("invalid CT chain base64")?;
+                let mut chain = extra.as_slice();
+                let (buffer, range) = match record {
+                    Entry::Certificate(der) => {
+                        let start = 2 + 8 + 2 + 3;
+                        let end = start + der.len();
+                        (leaf, start..end)
+                    }
+                    Entry::Precertificate => {
+                        let der = certificate(&mut chain)?;
+                        let end = 3 + der.len();
+                        (extra[..end].to_vec(), 3..end)
+                    }
+                };
+                certificate_chain(&mut chain)?;
+                entries.push((buffer, range));
+            }
+            for (offset, (buffer, range)) in entries.iter().enumerate() {
+                visit(start + offset as u64, &buffer[range.clone()]);
             }
             Ok(start + count)
         }
@@ -450,36 +533,6 @@ fn tile_prefix(number: u64) -> String {
     } else {
         format!("{}/x{:03}", tile_prefix(number / 1000), number % 1000)
     }
-}
-
-fn take<'a>(input: &mut &'a [u8], count: usize) -> Result<&'a [u8]> {
-    let (value, rest) = input
-        .split_at_checked(count)
-        .context("truncated CT entry")?;
-    *input = rest;
-    Ok(value)
-}
-
-fn vector<'a>(input: &mut &'a [u8], length_bytes: usize) -> Result<&'a [u8]> {
-    let length = take(input, length_bytes)?
-        .iter()
-        .fold(0usize, |length, byte| (length << 8) | usize::from(*byte));
-    take(input, length)
-}
-
-fn timestamped_entry<'a>(input: &mut &'a [u8]) -> Result<(&'a [u8], bool)> {
-    take(input, 8)?;
-    let precert = match take(input, 2)? {
-        [0, 0] => false,
-        [0, 1] => {
-            take(input, 32)?;
-            true
-        }
-        _ => bail!("unsupported CT entry type"),
-    };
-    let der = vector(input, 3)?;
-    vector(input, 2)?;
-    Ok((der, precert))
 }
 
 #[cfg(test)]
@@ -550,7 +603,13 @@ mod tests {
             while reader.read_line(&mut line).unwrap() > 0 && line != "\r\n" {
                 line.clear();
             }
-            second.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"tree_size\":9}").unwrap();
+            let body = r#"{"tree_size":9,"timestamp":1,"sha256_root_hash":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","tree_head_signature":"BAMAAQA="}"#;
+            write!(
+                second,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
             thread::sleep(Duration::from_millis(350));
             drop(first);
         });
@@ -597,10 +656,10 @@ mod tests {
         assert_eq!(tile_path(1_234_067), "x001/x234/067");
         let mut leaf = vec![0; 10];
         leaf.extend([0, 0, 2, 0xaa, 0xbb, 0, 0]);
-        assert_eq!(
+        assert!(matches!(
             timestamped_entry(&mut leaf.as_slice()).unwrap(),
-            (&[0xaa, 0xbb][..], false)
-        );
+            Entry::Certificate([0xaa, 0xbb])
+        ));
         assert!(timestamped_entry(&mut &leaf[..leaf.len() - 1]).is_err());
     }
 }
