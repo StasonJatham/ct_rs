@@ -40,7 +40,7 @@ Put one rule per line in `rules.txt`. Valid edits reload automatically.
 | --- | --- |
 | `login` | Literal substring using Aho–Corasick |
 | `domain:example.net` | The domain and its subdomains |
-| `re:(^|\.)example\.org$` | A Rust regex against the hostname |
+| `re:(^\|\.)example\.org$` | A Rust regex against the hostname |
 
 Use `-a -r rules.txt -d matches.sqlite` to rank individual rules by throughput,
 slowest first. The audit uses 1,000 recent hostnames from SQLite when available
