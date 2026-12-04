@@ -14,7 +14,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-// The same held-out tiles used in the published comparison.
 const PUBLIC_TILES: [(&str, u64); 5] = [
     ("https://mon.sycamore.ct.letsencrypt.org/2026h2/", 4_433_995),
     ("https://mon.willow.ct.letsencrypt.org/2026h2/", 4_223_993),
@@ -34,10 +33,13 @@ const PUBLIC_TILES: [(&str, u64); 5] = [
 struct Args {
     #[arg(long, default_value = "rules.example.txt")]
     rules: PathBuf,
-    /// Number of timed passes over the corpus.
-    #[arg(long, default_value = "100")]
+    #[arg(
+        help = "Number of timed passes over the corpus",
+        long,
+        default_value = "100"
+    )]
     passes: NonZeroUsize,
-    /// Local DER certificates. With none, download the pinned public CT tiles.
+    #[arg(help = "Local DER certificates. With none, download the pinned public CT tiles")]
     certificates: Vec<PathBuf>,
 }
 

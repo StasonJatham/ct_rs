@@ -1,5 +1,3 @@
-//! Process-only counters. Sampled by the interactive panel, never in headless mode.
-
 pub fn sample() -> (Option<f64>, Option<f64>) {
     (cpu_seconds(), resident_mib())
 }
@@ -7,7 +5,6 @@ pub fn sample() -> (Option<f64>, Option<f64>) {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn cpu_seconds() -> Option<f64> {
     let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
-    // SAFETY: getrusage writes this output struct on success.
     if unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) } != 0 {
         return None;
     }
@@ -25,7 +22,6 @@ fn cpu_seconds() -> Option<f64> {
 fn resident_mib() -> Option<f64> {
     let mut info = std::mem::MaybeUninit::<libc::proc_taskinfo>::uninit();
     let size = std::mem::size_of::<libc::proc_taskinfo>() as libc::c_int;
-    // SAFETY: the buffer matches PROC_PIDTASKINFO's expected layout and size.
     let written = unsafe {
         libc::proc_pidinfo(
             libc::getpid(),

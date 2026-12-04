@@ -8,8 +8,6 @@ use x509_parser::{
     prelude::*,
 };
 
-// Common v3 certificates can be read without allocating an extension vector
-// or a big integer for the serial. The standard parser handles other encodings.
 fn borrowed_san(der: &[u8]) -> Option<&[u8]> {
     let ([], certificate) = element(der, 0x30)? else {
         return None;
@@ -73,7 +71,6 @@ pub fn matching_hosts(der: &[u8], rules: &Rules) -> Result<Vec<String>> {
     matching_hosts_by(der, |host| rules.matches(host))
 }
 
-/// Apply a matcher to each normalized DNS name exposed by the certificate.
 pub fn matching_hosts_by(der: &[u8], mut matches: impl FnMut(&str) -> bool) -> Result<Vec<String>> {
     if let Some(san) = borrowed_san(der) {
         return matching_dns_hosts(san, &mut matches);
@@ -184,7 +181,7 @@ mod tests {
             ("a\n.example.net", None),
             ("-a.example.net", None),
             ("a-.example.net", None),
-            ("örsa.de", None), // DNS SANs carry ASCII A-labels.
+            ("örsa.de", None),
         ];
         for (host, expected) in cases {
             let mut called = false;

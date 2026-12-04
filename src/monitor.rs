@@ -168,8 +168,6 @@ impl WorkerState {
     }
 }
 
-// Parking can return early (including after a blocking HTTP request unparks
-// this thread). Recheck the deadline before issuing another network request.
 fn wait(state: &WorkerState, duration: Duration) {
     let started = Instant::now();
     while !state.stopped.load(Ordering::Relaxed) {
@@ -210,7 +208,6 @@ pub fn run(
         sum.wrapping_mul(31).wrapping_add(u64::from(byte))
     });
     let poll_ms = u64::try_from(poll.as_millis()).unwrap_or(u64::MAX).max(1);
-    // Stagger initial polls so starting the full roster does not hit an operator at once.
     wait(&state, Duration::from_millis(phase % poll_ms));
     while !state.stopped.load(Ordering::Relaxed) {
         let poll_started = Instant::now();
@@ -223,7 +220,6 @@ pub fn run(
                 checkpoint_retry.reset();
                 observed_head = Some(head);
                 if position.is_none() {
-                    // A stale head must never rewind a stored cursor and replay committed matches.
                     let start = match saved {
                         Some(saved) if resume => saved,
                         Some(saved) => head.max(saved),
@@ -254,7 +250,6 @@ pub fn run(
                             .read()
                             .map_err(|_| anyhow!("rules lock poisoned"))?
                             .clone();
-                        // Keep static windows tile-aligned. Legacy servers can return short pages.
                         let full_windows = (head - start) / TILE_SIZE;
                         let count = full_windows.min(u64::from(fetch_workers));
                         if count > 1
@@ -348,7 +343,6 @@ pub fn run(
                     .and_then(reqwest::Error::status)
                     == Some(reqwest::StatusCode::FORBIDDEN)
             });
-            // Forbidden endpoints get an occasional probe at the configured cap.
             let delay = if forbidden {
                 retry_policy.maximum()
             } else if checkpoint_failed {
@@ -388,7 +382,6 @@ fn commit(output: &Mutex<Output>, log: &str, start: u64, batch: Batch) -> u64 {
             batch.malformed, batch.next
         ));
     }
-    // Output failure is fatal. Retrying a partially written stdout batch could duplicate records.
     if let Err(error) = persist(output, log, batch.next, &batch.matches, batch.fetched_hosts) {
         console::notice(format_args!(
             "output failed for {log} at {}: {error:#}",

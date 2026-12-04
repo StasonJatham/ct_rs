@@ -39,66 +39,82 @@ struct Args {
         default_value = "rules.txt"
     )]
     rules: PathBuf,
-    /// Append hostname observations and save resume cursors to SQLite.
-    #[arg(long, short = 'd', help_heading = "Rules and output")]
-    db: Option<PathBuf>,
-    /// Catch up from the saved SQLite position after a restart.
-    #[arg(long, short = 'R', help_heading = "Rules and output", requires = "db")]
-    resume: bool,
-    /// Seconds between tree head polls.
-    #[arg(long, short = 'p', help_heading = "Polling and catch-up", default_value_t = 5, value_parser = clap::value_parser!(u64).range(1..))]
-    poll: u64,
-    /// Override the poll interval in milliseconds for explicitly selected logs.
-    #[arg(long, short = 'm', help_heading = "Polling and catch-up", value_parser = clap::value_parser!(u64).range(100..), requires = "explicit_logs")]
-    poll_ms: Option<u64>,
-    /// First retry delay in milliseconds. Defaults to the poll interval.
-    #[arg(long, short = 'b', help_heading = "Polling and catch-up", value_parser = clap::value_parser!(u64).range(1..))]
-    retry_base_ms: Option<u64>,
-    /// Maximum local retry delay in milliseconds. Defaults to 32 times the first delay.
-    #[arg(long, short = 'B', help_heading = "Polling and catch-up", value_parser = clap::value_parser!(u64).range(1..))]
-    retry_max_ms: Option<u64>,
-    /// Concurrent requests per log during catch-up.
-    #[arg(long, short = 'w', help_heading = "Polling and catch-up", default_value_t = 4, visible_alias = "tile-workers", value_parser = clap::value_parser!(u8).range(1..=16))]
-    fetch_workers: u8,
-    /// Legacy read URL. Repeat to select multiple logs.
-    #[arg(long, short = 'l', help_heading = "Log sources")]
-    log: Vec<String>,
-    /// Static CT monitoring URL. Repeat to select multiple logs.
-    #[arg(long, short = 't', help_heading = "Log sources")]
-    tiled_log: Vec<String>,
-    /// Replace the default Chrome and Apple log-list URLs. Repeat to combine lists.
     #[arg(
+        help = "Append hostname observations and save resume cursors to SQLite",
+        long,
+        short = 'd',
+        help_heading = "Rules and output"
+    )]
+    db: Option<PathBuf>,
+    #[arg(
+        help = "Catch up from the saved SQLite position after a restart",
+        long,
+        short = 'R',
+        help_heading = "Rules and output",
+        requires = "db"
+    )]
+    resume: bool,
+    #[arg(help = "Seconds between tree head polls", long, short = 'p', help_heading = "Polling and catch-up", default_value_t = 5, value_parser = clap::value_parser!(u64).range(1..))]
+    poll: u64,
+    #[arg(help = "Override the poll interval in milliseconds for explicitly selected logs", long, short = 'm', help_heading = "Polling and catch-up", value_parser = clap::value_parser!(u64).range(100..), requires = "explicit_logs")]
+    poll_ms: Option<u64>,
+    #[arg(help = "First retry delay in milliseconds. Defaults to the poll interval", long, short = 'b', help_heading = "Polling and catch-up", value_parser = clap::value_parser!(u64).range(1..))]
+    retry_base_ms: Option<u64>,
+    #[arg(help = "Maximum local retry delay in milliseconds. Defaults to 32 times the first delay", long, short = 'B', help_heading = "Polling and catch-up", value_parser = clap::value_parser!(u64).range(1..))]
+    retry_max_ms: Option<u64>,
+    #[arg(help = "Concurrent requests per log during catch-up", long, short = 'w', help_heading = "Polling and catch-up", default_value_t = 4, visible_alias = "tile-workers", value_parser = clap::value_parser!(u8).range(1..=16))]
+    fetch_workers: u8,
+    #[arg(
+        help = "Legacy read URL. Repeat to select multiple logs",
+        long,
+        short = 'l',
+        help_heading = "Log sources"
+    )]
+    log: Vec<String>,
+    #[arg(
+        help = "Static CT monitoring URL. Repeat to select multiple logs",
+        long,
+        short = 't',
+        help_heading = "Log sources"
+    )]
+    tiled_log: Vec<String>,
+    #[arg(
+        help = "Replace the default Chrome and Apple log-list URLs. Repeat to combine lists",
         long,
         short = 'L',
         help_heading = "Log sources",
         conflicts_with = "explicit_logs"
     )]
     log_list: Vec<String>,
-    /// Interval between log-list refreshes.
-    #[arg(long, short = 's', help_heading = "Log sources", default_value_t = 300, value_parser = clap::value_parser!(u64).range(1..))]
+    #[arg(help = "Interval between log-list refreshes", long, short = 's', help_heading = "Log sources", default_value_t = 300, value_parser = clap::value_parser!(u64).range(1..))]
     refresh_secs: u64,
-    /// Disable the interactive status panel. Diagnostics still go to stderr.
-    #[arg(long, short = 'q', help_heading = "Display")]
-    no_ui: bool,
-    /// Append monitor diagnostics to a file, including when the dashboard is enabled.
-    #[arg(long, short = 'D', help_heading = "Display")]
-    diagnostics: Option<PathBuf>,
-    /// Rank individual rules using 1,000 recently fetched hostnames, then exit.
     #[arg(
+        help = "Disable the interactive status panel. Diagnostics still go to stderr",
+        long,
+        short = 'q',
+        help_heading = "Display"
+    )]
+    no_ui: bool,
+    #[arg(
+        help = "Append monitor diagnostics to a file, including when the dashboard is enabled",
+        long,
+        short = 'D',
+        help_heading = "Display"
+    )]
+    diagnostics: Option<PathBuf>,
+    #[arg(
+        help = "Rank individual rules using 1,000 recently fetched hostnames, then exit",
         long,
         short = 'a',
         help_heading = "Rules and output",
         conflicts_with = "resume"
     )]
     rule_audit: bool,
-    /// Print MATCH or MISS for a hostname and exit. Repeat for multiple hostnames.
-    #[arg(long, value_name = "HOST", help_heading = "Offline rule checks", conflicts_with_all = ["rule_audit", "db"])]
+    #[arg(help = "Print MATCH or MISS for a hostname and exit. Repeat for multiple hostnames", long, value_name = "HOST", help_heading = "Offline rule checks", conflicts_with_all = ["rule_audit", "db"])]
     check_host: Vec<String>,
-    /// Fail if this hostname does not match. Repeat for multiple hostnames.
-    #[arg(long, value_name = "HOST", help_heading = "Offline rule checks", conflicts_with_all = ["rule_audit", "db"])]
+    #[arg(help = "Fail if this hostname does not match. Repeat for multiple hostnames", long, value_name = "HOST", help_heading = "Offline rule checks", conflicts_with_all = ["rule_audit", "db"])]
     expect_match: Vec<String>,
-    /// Fail if this hostname matches. Repeat for multiple hostnames.
-    #[arg(long, value_name = "HOST", help_heading = "Offline rule checks", conflicts_with_all = ["rule_audit", "db"])]
+    #[arg(help = "Fail if this hostname matches. Repeat for multiple hostnames", long, value_name = "HOST", help_heading = "Offline rule checks", conflicts_with_all = ["rule_audit", "db"])]
     expect_miss: Vec<String>,
 }
 

@@ -35,7 +35,6 @@ fn migrate_observations(db: &mut Connection, path: &Path) -> Result<()> {
         return Ok(());
     }
 
-    // Hold off writers while a second connection snapshots the old data.
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let timestamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
     let mut backup_path = path.as_os_str().to_os_string();
@@ -254,7 +253,6 @@ mod tests {
             )
             .unwrap();
 
-        // The failure happens after both the observation insert and the cursor update.
         assert!(
             output
                 .save(log, 6, &[entry(5)], VecDeque::from(["example".to_owned()]))

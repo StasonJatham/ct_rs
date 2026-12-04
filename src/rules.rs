@@ -6,8 +6,6 @@ use std::{
     net::{IpAddr, SocketAddr},
 };
 
-// Bound the number of patterns sharing one lazy DFA cache. Large mixed sets
-// can exhaust that cache and fall back to the much slower PikeVM.
 const REGEX_GROUP_SIZE: usize = 64;
 
 pub struct Rules {
@@ -157,7 +155,6 @@ impl Rules {
         self.domains.is_empty() && self.literals.is_none() && self.regexes.is_empty()
     }
 
-    /// Validate and normalize a supplied hostname before applying the live matcher.
     pub fn check_hostname(&self, host: &str) -> Result<bool> {
         if let Some(name) = host.strip_prefix("*.") {
             let ascii = hostname_rule(name)?;
@@ -166,7 +163,6 @@ impl Rules {
         Ok(self.matches(&hostname_rule(host)?))
     }
 
-    /// Match an ASCII-lowercase hostname without a terminal dot.
     pub fn matches(&self, host: &str) -> bool {
         if !self.domains.is_empty()
             && std::iter::once(host)

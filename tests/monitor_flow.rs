@@ -15,7 +15,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-// Self-signed test leaf with mixed-case, duplicate, wildcard, and IP SANs.
 const CERT: &[u8] = include_bytes!("fixtures/ct-leaf.der");
 
 struct Server {
@@ -186,8 +185,6 @@ fn test_host(index: usize) -> String {
 }
 
 fn indexed_certificate(index: usize) -> Vec<u8> {
-    // Change the two five-byte labels without altering DER framing. The test log
-    // exercises parsing, and ct_rs does not verify X.509 signatures.
     let mut der = CERT.to_vec();
     for label in [b"LOGIN", b"login"] {
         let start = der
@@ -252,7 +249,6 @@ fn legacy_short_pages_recover_and_reload_without_replaying_saved_matches() {
         let entries = if start == 3 && gap_requests.fetch_add(1, SeqCst) == 0 {
             vec![]
         } else {
-            // The server deliberately returns one entry even when many were requested.
             vec![match start {
                 4 => legacy_entry(b"invalid DER"),
                 6 => legacy_entry(&indexed_certificate(start)),
@@ -315,7 +311,6 @@ fn legacy_short_pages_recover_and_reload_without_replaying_saved_matches() {
     );
     drop(monitor);
 
-    // Restart below the saved head and then recover. The committed index stays unique.
     stage.store(7, SeqCst);
     let mut resumed = Monitor::start(
         dir.path(),
@@ -342,7 +337,6 @@ fn legacy_short_pages_recover_and_reload_without_replaying_saved_matches() {
         ["*.xn--rsa-rna.de", "h0006.example.net", "login.example.net"]
     );
     let db = Connection::open(dir.path().join("test.sqlite")).unwrap();
-    // Five valid entries with four DNS names each reached the audit sampler.
     let sampled: i64 = db
         .query_row("SELECT max(sequence) FROM audit_samples", [], |row| {
             row.get(0)
@@ -398,7 +392,6 @@ fn discovery_filters_rosters_and_keeps_last_snapshot_during_outage() {
     let state = head.clone();
     let roster = Arc::new(AtomicUsize::new(0));
     let requests = roster.clone();
-    // Absolute fixture URLs can be reconstructed from a separately bound upstream.
     let upstream = Server::new(move |path| {
         if path == "/primary/ct/v1/get-sth" {
             return (200, tree_head(state.load(SeqCst)).to_string().into_bytes());
@@ -614,16 +607,16 @@ fn precertificate_decoders_use_leaf_der_and_reject_truncated_payloads() {
     }
     let mut precert = vec![0; 10];
     precert[9] = 1;
-    precert.extend([0; 32]); // Issuer key hash.
+    precert.extend([0; 32]);
     precert.extend(vector24(b"tbs, not the leaf certificate"));
-    precert.extend([0; 2]); // CT extensions.
+    precert.extend([0; 2]);
     let mut tile = precert.clone();
     tile.extend(vector24(CERT));
     tile.extend(32_u16.to_be_bytes());
-    tile.extend([0; 32]); // One issuer fingerprint.
+    tile.extend([0; 32]);
     let truncated = tile[..tile.len() - 1].to_vec();
     let mut extra = vector24(CERT);
-    extra.extend([0; 3]); // Empty precertificate chain.
+    extra.extend([0; 3]);
     let leaf_input = STANDARD.encode([vec![0; 2], precert].concat());
     let server = Server::new(move |path| match path {
         "/tiled/tile/data/000.p/1" => (200, tile.clone()),
@@ -725,7 +718,7 @@ fn rejects_bad_heads_and_whole_pages_before_visiting_any_record() {
 
     let leaf = legacy_entry(CERT);
     let mut tile = [timestamped(CERT), vec![0; 2]].concat().repeat(2);
-    tile.pop(); // A valid first record followed by an incomplete second record.
+    tile.pop();
     let server = Server::new(move |path| match path {
         "/legacy/ct/v1/get-sth" => (200, br#"{"tree_size":123}"#.to_vec()),
         "/static/checkpoint" => (200, b"example.net\n123\nnot-a-root\n".to_vec()),
@@ -773,7 +766,6 @@ fn response_limits_apply_to_content_length_chunked_and_gzip_bodies() {
 
     let plain = b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nhelloworld";
     let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n5\r\nworld\r\n0\r\n\r\n";
-    // The compressed response is below the limit, but expands past it.
     let gzip = [
         31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 115, 116, 28, 5, 163, 96, 20, 140, 84, 0, 0, 26, 251,
         55, 183, 0, 4, 0, 0,

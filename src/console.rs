@@ -139,7 +139,6 @@ pub fn notice(message: fmt::Arguments<'_>) {
     }
 }
 
-// Suspend the panel around a batch only when stdout shares the interactive terminal.
 pub fn with_stdout<T>(write_batch: impl FnOnce() -> T) -> T {
     if let Some(console) = CONSOLE.get().filter(|console| console.stdout_is_terminal)
         && let Ok(mut frame) = console.frame.lock()
@@ -185,7 +184,6 @@ pub fn render(status: Status) {
             frame.last_rule_timing = *total;
         }
         let ingest = (entries - frame.last_entries) as f64 / elapsed.as_secs_f64();
-        // Keep a short smoothed rate next to the last sample for bursty log publication.
         let weight = 1.0 - (-elapsed.as_secs_f64() / 10.0).exp();
         frame.average += weight * (ingest - frame.average);
         frame.cpu = cpu;
@@ -235,8 +233,6 @@ pub fn render(status: Status) {
     if status.retrying > 0 {
         logs.push_str(&format!("    {} retrying", status.retrying));
     }
-    // Badge colors set both foreground and background, so the theme cannot
-    // pair a light accent with a light background. Body text inherits the theme.
     let (brand, warning) = if console.extended_color {
         ("\x1b[1;38;5;17;48;5;153m", "\x1b[1;38;5;52;48;5;222m")
     } else {
@@ -266,7 +262,6 @@ pub fn render(status: Status) {
         lines.push((" Skipped ", skipped.as_str(), warning));
     }
     for (label, text, style) in lines.into_iter().take(usize::from(rows).saturating_sub(1)) {
-        // All generated text is ASCII. Leave the last column free to avoid terminal wrapping.
         let label = &label[..label.len().min(width)];
         let text = &text[..text.len().min(width - label.len())];
         let result = if console.color {

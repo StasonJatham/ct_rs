@@ -96,8 +96,6 @@ fn budgets_for(url: &str) -> (SharedBudget, SharedBudget, String, Duration) {
     let origin = parsed
         .as_ref()
         .map_or_else(|| url.to_owned(), |url| url.origin().ascii_serialization());
-    // Pace these operators together, but only apply an HTTP response's
-    // cooldown to requests addressed to the same host.
     let provider = ["skylight.geomys.org", "trustasia.com", "mon.ct.ipng.ch"]
         .into_iter()
         .find(|scope| {
@@ -163,7 +161,6 @@ pub struct Log {
 const MAX_HEAD_BODY: usize = 128 * 1024;
 const MAX_BATCH_BODY: usize = 32 * 1024 * 1024;
 
-/// Bound the decoded HTTP body, including when it is chunked or compressed.
 pub fn bounded_body(response: Response, limit: usize) -> Result<Vec<u8>> {
     let url = response.url().clone();
     let declared_size = response.content_length().unwrap_or(0);
@@ -307,7 +304,6 @@ impl Log {
                     && pacing.last_lane == lane
                     && pacing.waiting[1 - lane] > 0
                 {
-                    // Give the other lane the next slot while both have work.
                     pacing.gap.min(Duration::from_millis(20))
                 } else {
                     pacing.last_lane = lane;
@@ -366,7 +362,6 @@ impl Log {
                 .step()
         };
         let delay = local.max(hinted.unwrap_or_default());
-        // A header beyond the platform's clock range still leaves the local deadline in force.
         let delay = if now.checked_add(delay).is_some() {
             delay
         } else {
@@ -620,7 +615,6 @@ mod tests {
             .unwrap();
         thread::scope(|scope| {
             let failing = scope.spawn(|| log.head(&client).unwrap_err());
-            // The first accepted connection is guaranteed to be the slow shard.
             accepted.recv().unwrap();
             assert_eq!(sibling.head(&client).unwrap(), 9);
             let error = failing.join().unwrap();

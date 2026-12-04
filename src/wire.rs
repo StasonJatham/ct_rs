@@ -1,4 +1,3 @@
-//! Structural validation for RFC 6962 and Static CT monitoring responses.
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::Deserialize;
@@ -37,7 +36,6 @@ fn check_hash(encoded: &str) -> Result<()> {
 
 fn check_tls_signature(mut signature: &[u8]) -> Result<()> {
     let algorithms = take(&mut signature, 2)?;
-    // RFC 6962 uses SHA-256 with RSA or ECDSA.
     ensure!(
         matches!(algorithms, [4, 1 | 3]),
         "unsupported CT signature algorithms"
@@ -114,7 +112,6 @@ pub(crate) fn checkpoint_size(bytes: &[u8]) -> Result<u64> {
             signature.len() > 4,
             "checkpoint signature is missing its key ID or payload"
         );
-        // Other signatures can share the origin name and use different key formats.
         has_ct_signature |= key == origin
             && signature
                 .get(12..)
@@ -133,17 +130,17 @@ pub(crate) enum Entry<'a> {
 }
 
 pub(crate) fn timestamped_entry<'a>(input: &mut &'a [u8]) -> Result<Entry<'a>> {
-    take(input, 8)?; // Timestamp
+    take(input, 8)?;
     let precert = match take(input, 2)? {
         [0, 0] => false,
         [0, 1] => {
-            take(input, 32)?; // Issuer key hash
+            take(input, 32)?;
             true
         }
         _ => anyhow::bail!("unsupported CT entry type"),
     };
     let signed_entry = certificate(input)?;
-    vector(input, 2)?; // Opaque RFC 6962 extensions
+    vector(input, 2)?;
     Ok(if precert {
         Entry::Precertificate
     } else {
