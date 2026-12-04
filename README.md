@@ -28,12 +28,17 @@ throughput, log health, rule match time, CPU, and memory.
 
 | Option | What it does |
 | --- | --- |
-| `-d matches.sqlite` | Save matches and cursors to SQLite |
+| `-d matches.sqlite` | Append hostname observations and save resume cursors |
 | `--resume` | Catch up from a saved SQLite cursor |
-| `--keep-cert` | Include leaf certificates in the output |
 | `--no-ui` | Turn off the dashboard |
 | `-D monitor.log` | Write diagnostics to a file |
 | `--help` | Show all options |
+
+SQLite appends one row per matched hostname sighting to `observations`
+(`cert_sha256`, `host`, `created`). It stores the SHA-256 digest as 32 bytes
+and assigns the insertion time in UTC Unix seconds. Repeat sightings get
+their own rows. The digest is calculated from the certificate or precertificate
+DER, and the DER itself is discarded.
 
 Edit `rules.txt` while the monitor runs. Use a literal substring such as
 `login`, a domain rule such as `domain:example.net`, or a Rust regex such as

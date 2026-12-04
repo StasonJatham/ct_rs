@@ -1,8 +1,7 @@
 use crate::audit;
 use anyhow::{Context, Result};
-use base64::{Engine, engine::general_purpose::STANDARD};
 use rusqlite::{Connection, OptionalExtension, params};
-use serde::{Serialize, Serializer};
+use serde::Serialize;
 use std::{
     collections::VecDeque,
     fs::{File, OpenOptions},
@@ -13,13 +12,7 @@ use std::{
 pub struct Match {
     pub index: u64,
     pub hosts: Vec<String>,
-    pub certificate_der: Option<Vec<u8>>,
-}
-
-fn serialize_der<S: Serializer>(der: &Option<&[u8]>, serializer: S) -> Result<S::Ok, S::Error> {
-    der.as_ref()
-        .map(|bytes| STANDARD.encode(bytes))
-        .serialize(serializer)
+    pub cert_sha256: Option<[u8; 32]>,
 }
 
 pub struct Output {
@@ -53,11 +46,11 @@ impl Output {
              CREATE TABLE IF NOT EXISTS positions (
                  log TEXT PRIMARY KEY, next_index INTEGER NOT NULL
              );
-             CREATE TABLE IF NOT EXISTS matches (
-                 log TEXT NOT NULL, entry_index INTEGER NOT NULL,
-                 hosts TEXT NOT NULL, certificate_der BLOB,
-                 PRIMARY KEY (log, entry_index)
-             ) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS observations (
+                 cert_sha256 BLOB NOT NULL CHECK (length(cert_sha256) = 32),
+                 host TEXT NOT NULL,
+                 created INTEGER NOT NULL DEFAULT (unixepoch())
+             ) STRICT;
              CREATE TABLE IF NOT EXISTS audit_samples (
                  sequence INTEGER PRIMARY KEY, hosts TEXT NOT NULL
              );",
@@ -110,16 +103,18 @@ impl Output {
             sample.extend(hosts.into_iter().take(audit::SIZE - sample.len()));
         } else if let Some(db) = &mut self.database {
             let tx = db.transaction()?;
-            {
-                let mut insert =
-                    tx.prepare_cached("INSERT INTO matches VALUES (?1, ?2, ?3, ?4)")?;
+            if !matches.is_empty() {
+                let mut insert = tx.prepare_cached(
+                    "INSERT INTO observations (cert_sha256, host) VALUES (?1, ?2)",
+                )?;
                 for entry in matches {
-                    insert.execute(params![
-                        log,
-                        i64::try_from(entry.index)?,
-                        serde_json::to_string(&entry.hosts)?,
-                        entry.certificate_der
-                    ])?;
+                    let hash = entry
+                        .cert_sha256
+                        .as_ref()
+                        .context("missing certificate hash")?;
+                    for host in &entry.hosts {
+                        insert.execute(params![hash.as_slice(), host])?;
+                    }
                 }
             }
             tx.prepare_cached(
@@ -151,11 +146,6 @@ impl Output {
                     log: &'a str,
                     index: u64,
                     hosts: &'a [String],
-                    #[serde(
-                        skip_serializing_if = "Option::is_none",
-                        serialize_with = "serialize_der"
-                    )]
-                    certificate_der: Option<&'a [u8]>,
                 }
                 for entry in matches {
                     serde_json::to_writer(
@@ -164,7 +154,6 @@ impl Output {
                             log,
                             index: entry.index,
                             hosts: &entry.hosts,
-                            certificate_der: entry.certificate_der.as_deref(),
                         },
                     )?;
                     out.write_all(b"\n")?;
@@ -182,7 +171,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn failed_batch_rolls_back_matches_cursor_and_audit_sample() {
+    fn failed_batch_rolls_back_observations_cursor_and_audit_sample() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("matches.sqlite");
         let mut output = Output::open(Some(db_path.clone())).unwrap();
@@ -190,7 +179,7 @@ mod tests {
         let entry = |index| Match {
             index,
             hosts: vec![format!("host{index}.example")],
-            certificate_der: None,
+            cert_sha256: Some([7; 32]),
         };
         output.save(log, 5, &[entry(4)], VecDeque::new()).unwrap();
         assert!(Output::open(Some(db_path.clone())).is_err());
@@ -202,7 +191,7 @@ mod tests {
             )
             .unwrap();
 
-        // The failure happens after both the match insert and the cursor upsert.
+        // The failure happens after both the observation insert and the cursor update.
         assert!(
             output
                 .save(log, 6, &[entry(5)], VecDeque::from(["example".to_owned()]))
@@ -211,11 +200,11 @@ mod tests {
         assert_eq!(output.position(log).unwrap(), Some(5));
         assert_eq!(
             observer
-                .query_row("SELECT group_concat(entry_index) FROM matches", [], |row| {
+                .query_row("SELECT group_concat(host) FROM observations", [], |row| {
                     row.get::<_, String>(0)
                 })
                 .unwrap(),
-            "4"
+            "host4.example"
         );
         assert_eq!(
             observer
@@ -236,10 +225,74 @@ mod tests {
         assert_eq!(reopened.position(log).unwrap(), Some(6));
         assert_eq!(
             observer
-                .query_row("SELECT count(*) FROM matches", [], |row| row
+                .query_row("SELECT count(*) FROM observations", [], |row| row
                     .get::<_, i64>(0))
                 .unwrap(),
             2
+        );
+    }
+
+    #[test]
+    fn observations_append_repeated_hosts_and_hashes_after_reopening_a_legacy_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("matches.sqlite");
+        {
+            let legacy = Connection::open(&db_path).unwrap();
+            legacy
+                .execute_batch(
+                    r#"CREATE TABLE matches (
+                     log TEXT NOT NULL, entry_index INTEGER NOT NULL,
+                     hosts TEXT NOT NULL, certificate_der BLOB,
+                     PRIMARY KEY (log, entry_index)
+                 ) WITHOUT ROWID;
+                 INSERT INTO matches VALUES ('legacy', 3, '["legacy.example"]', NULL);"#,
+                )
+                .unwrap();
+        }
+        let entry = |index| Match {
+            index,
+            hosts: vec!["*.example.org".into(), "api.example.org".into()],
+            cert_sha256: Some([7; 32]),
+        };
+        {
+            let mut output = Output::open(Some(db_path.clone())).unwrap();
+            output
+                .save("log-a", 1, &[entry(0)], VecDeque::new())
+                .unwrap();
+        }
+        let mut output = Output::open(Some(db_path.clone())).unwrap();
+        output
+            .save("log-a", 2, &[entry(1)], VecDeque::new())
+            .unwrap();
+        output
+            .save("log-b", 1, &[entry(0)], VecDeque::new())
+            .unwrap();
+        let db = Connection::open(db_path).unwrap();
+        let mut query = db
+            .prepare("SELECT host, cert_sha256, created FROM observations ORDER BY rowid")
+            .unwrap();
+        let rows: Vec<_> = query
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Vec<u8>>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(rows.len(), 6);
+        for (pair, row) in rows.iter().enumerate() {
+            assert_eq!(row.0, ["*.example.org", "api.example.org"][pair % 2]);
+            assert_eq!(row.1, [7; 32]);
+            assert!(row.2 > 0);
+        }
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM matches", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            1
         );
     }
 

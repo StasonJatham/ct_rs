@@ -160,23 +160,43 @@ fn position(dir: &Path, url: &str) -> Option<i64> {
     .ok()
 }
 
-type SavedMatch = (i64, Vec<String>, Option<Vec<u8>>);
+type Observation = (String, Vec<u8>, i64);
 
-fn matches(dir: &Path) -> Vec<SavedMatch> {
+fn observations(dir: &Path) -> Vec<Observation> {
     let db = Connection::open(dir.join("test.sqlite")).unwrap();
     let mut statement = db
-        .prepare("SELECT entry_index, hosts, certificate_der FROM matches ORDER BY entry_index")
+        .prepare("SELECT host, cert_sha256, created FROM observations ORDER BY rowid")
         .unwrap();
     statement
-        .query_map([], |row| {
-            Ok((row.get(0)?, row.get::<_, String>(1)?, row.get(2)?))
-        })
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
         .unwrap()
-        .map(|row| {
-            let (index, hosts, der) = row.unwrap();
-            (index, serde_json::from_str(&hosts).unwrap(), der)
-        })
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+fn observed_hosts(dir: &Path) -> Vec<String> {
+    observations(dir)
+        .into_iter()
+        .map(|(host, _, _)| host)
         .collect()
+}
+
+fn test_host(index: usize) -> String {
+    format!("h{index:04x}.example.net")
+}
+
+fn indexed_certificate(index: usize) -> Vec<u8> {
+    // Change the two five-byte labels without altering DER framing. The test log
+    // exercises parsing, and ct_rs does not verify X.509 signatures.
+    let mut der = CERT.to_vec();
+    for label in [b"LOGIN", b"login"] {
+        let start = der
+            .windows(label.len())
+            .position(|window| window == label)
+            .unwrap();
+        der[start..start + label.len()].copy_from_slice(format!("h{index:04x}").as_bytes());
+    }
+    der
 }
 
 fn timestamped(der: &[u8]) -> Vec<u8> {
@@ -242,29 +262,29 @@ fn legacy_short_pages_recover_and_reload_without_replaying_saved_matches() {
     fs::write(&rules, "domain:example.net\n").unwrap();
     let mut monitor = Monitor::start(
         dir.path(),
-        &[
-            "-l",
-            &server.url,
-            "-m",
-            "100",
-            "-d",
-            "test.sqlite",
-            "--keep-cert",
-        ],
+        &["-l", &server.url, "-m", "100", "-d", "test.sqlite"],
     );
     monitor.wait(|| (position(dir.path(), &server.url) == Some(3)).then_some(()));
-    assert!(matches(dir.path()).is_empty());
+    assert!(observations(dir.path()).is_empty());
 
     stage.store(6, SeqCst);
     monitor.wait(|| (position(dir.path(), &server.url) == Some(6)).then_some(()));
-    let first = matches(dir.path());
+    let first = observations(dir.path());
     assert_eq!(
-        first,
-        vec![
-            (3, vec!["login.example.net".into()], Some(CERT.to_vec())),
-            (5, vec!["login.example.net".into()], Some(CERT.to_vec())),
-        ]
+        observed_hosts(dir.path()),
+        ["login.example.net", "login.example.net"]
     );
+    assert_eq!(first[0].1, first[1].1);
+    let hash: String = first[0]
+        .1
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    assert_eq!(
+        hash,
+        "482e489d15e523f32a3585191d1b82cdbae501fa87391e3acbbdb3584f48c4f0"
+    );
+    assert!(first.iter().all(|row| row.2 > 0));
     assert!(gaps.load(SeqCst) >= 2);
     assert!(monitor.log().contains("publication pending"));
     assert!(monitor.log().contains("unparseable certificates"));
@@ -277,7 +297,7 @@ fn legacy_short_pages_recover_and_reload_without_replaying_saved_matches() {
     }
     stage.store(7, SeqCst);
     monitor.wait(|| (position(dir.path(), &server.url) == Some(7)).then_some(()));
-    assert_eq!(matches(dir.path())[2].1, ["login.example.net"]);
+    assert_eq!(observed_hosts(dir.path())[2], "login.example.net");
 
     fs::write(&rules, "domain:örsa.de\n").unwrap();
     while !monitor.log().contains("reloaded rules.txt") {
@@ -286,7 +306,7 @@ fn legacy_short_pages_recover_and_reload_without_replaying_saved_matches() {
     }
     stage.store(8, SeqCst);
     monitor.wait(|| (position(dir.path(), &server.url) == Some(8)).then_some(()));
-    assert_eq!(matches(dir.path())[3].1, ["*.xn--rsa-rna.de"]);
+    assert_eq!(observed_hosts(dir.path())[3], "*.xn--rsa-rna.de");
     drop(monitor);
 
     // Restart below the saved head and then recover. The committed index stays unique.
@@ -311,12 +331,16 @@ fn legacy_short_pages_recover_and_reload_without_replaying_saved_matches() {
     assert_eq!(position(dir.path(), &server.url), Some(8));
     stage.store(9, SeqCst);
     resumed.wait(|| (position(dir.path(), &server.url) == Some(9)).then_some(()));
-    let saved = matches(dir.path());
     assert_eq!(
-        saved.iter().map(|row| row.0).collect::<Vec<_>>(),
-        [3, 5, 6, 7, 8]
+        observed_hosts(dir.path()),
+        [
+            "login.example.net",
+            "login.example.net",
+            "login.example.net",
+            "*.xn--rsa-rna.de",
+            "*.xn--rsa-rna.de"
+        ],
     );
-    assert!(saved.last().unwrap().2.is_none());
 }
 
 #[test]
@@ -327,11 +351,13 @@ fn static_tile_fallback_obeys_checkpoint_boundary_and_reports_pending_gap() {
     let tile_published = published.clone();
     let seen_gap = Arc::new(AtomicBool::new(false));
     let gap = seen_gap.clone();
-    let tile_entry = [timestamped(CERT), vec![0; 2]].concat();
+    let tile: Vec<u8> = (0..256)
+        .flat_map(|index| [timestamped(&indexed_certificate(index)), vec![0; 2]].concat())
+        .collect();
     let server = Server::new(move |path| match path {
         "/checkpoint" => (200, checkpoint(tree_size.load(SeqCst)).into_bytes()),
         "/tile/data/000.p/4" | "/tile/data/000.p/5" => (404, vec![]),
-        "/tile/data/000" if tile_published.load(SeqCst) => (200, tile_entry.repeat(256)),
+        "/tile/data/000" if tile_published.load(SeqCst) => (200, tile.clone()),
         "/tile/data/000" => {
             gap.store(true, SeqCst);
             (404, vec![])
@@ -348,25 +374,13 @@ fn static_tile_fallback_obeys_checkpoint_boundary_and_reports_pending_gap() {
     head.store(4, SeqCst);
     monitor.wait(|| seen_gap.load(SeqCst).then_some(()));
     assert_eq!(position(dir.path(), &server.url), Some(2));
-    assert!(matches(dir.path()).is_empty());
+    assert!(observations(dir.path()).is_empty());
     published.store(true, SeqCst);
     monitor.wait(|| (position(dir.path(), &server.url) == Some(4)).then_some(()));
-    assert_eq!(
-        matches(dir.path())
-            .iter()
-            .map(|row| row.0)
-            .collect::<Vec<_>>(),
-        [2, 3]
-    );
+    assert_eq!(observed_hosts(dir.path()), [2, 3].map(test_host));
     head.store(5, SeqCst);
     monitor.wait(|| (position(dir.path(), &server.url) == Some(5)).then_some(()));
-    assert_eq!(
-        matches(dir.path())
-            .iter()
-            .map(|row| row.0)
-            .collect::<Vec<_>>(),
-        [2, 3, 4]
-    );
+    assert_eq!(observed_hosts(dir.path()), [2, 3, 4].map(test_host));
     assert!(monitor.log().contains("publication pending"));
 }
 
@@ -651,20 +665,22 @@ fn parallel_catchup_cannot_commit_a_later_window_across_an_earlier_gap() {
         if path == "/ct/v1/get-sth" {
             return (200, tree_head(state.load(SeqCst)).to_string().into_bytes());
         }
-        let count = if path == "/ct/v1/get-entries?start=0&end=255" {
-            if first_window.load(SeqCst) { 256 } else { 0 }
+        let range = if path == "/ct/v1/get-entries?start=0&end=255" {
+            if first_window.load(SeqCst) {
+                0..256
+            } else {
+                0..0
+            }
         } else if path == "/ct/v1/get-entries?start=256&end=511" {
             later_window.store(true, SeqCst);
-            256
+            256..512
         } else {
             return (400, path.as_bytes().to_vec());
         };
-        (
-            200,
-            json!({"entries":vec![legacy_entry(CERT); count]})
-                .to_string()
-                .into_bytes(),
-        )
+        let entries: Vec<_> = range
+            .map(|index| legacy_entry(&indexed_certificate(index)))
+            .collect();
+        (200, json!({"entries": entries}).to_string().into_bytes())
     });
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("rules.txt"), "domain:example.net\n").unwrap();
@@ -685,11 +701,13 @@ fn parallel_catchup_cannot_commit_a_later_window_across_an_earlier_gap() {
     head.store(512, SeqCst);
     monitor.wait(|| later_seen.load(SeqCst).then_some(()));
     assert_eq!(position(dir.path(), &server.url), Some(0));
-    assert!(matches(dir.path()).is_empty());
+    assert!(observations(dir.path()).is_empty());
     first_ready.store(true, SeqCst);
     monitor.wait(|| (position(dir.path(), &server.url) == Some(512)).then_some(()));
-    let indices: Vec<_> = matches(dir.path()).iter().map(|row| row.0).collect();
-    assert_eq!(indices, (0..512).collect::<Vec<_>>());
+    assert_eq!(
+        observed_hosts(dir.path()),
+        (0..512).map(test_host).collect::<Vec<_>>()
+    );
 }
 
 #[test]

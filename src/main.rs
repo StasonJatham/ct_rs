@@ -39,15 +39,12 @@ struct Args {
         default_value = "rules.txt"
     )]
     rules: PathBuf,
-    /// Write matches and resumable positions to this SQLite database.
+    /// Append hostname observations and save resume cursors to SQLite.
     #[arg(long, short = 'd', help_heading = "Rules and output")]
     db: Option<PathBuf>,
     /// Catch up from the saved SQLite position after a restart.
     #[arg(long, short = 'R', help_heading = "Rules and output", requires = "db")]
     resume: bool,
-    /// Include the leaf certificate or precertificate.
-    #[arg(long, short = 'c', help_heading = "Rules and output")]
-    keep_cert: bool,
     /// Seconds between tree head polls.
     #[arg(long, short = 'p', help_heading = "Polling and catch-up", default_value_t = 5, value_parser = clap::value_parser!(u64).range(1..))]
     poll: u64,
@@ -205,7 +202,7 @@ fn main() -> Result<()> {
         thread::spawn(move || discovery::refresh(client, sources, interval, send));
     }
     let settings = monitor::Settings {
-        keep_cert: args.keep_cert,
+        hash_matches: sqlite && !args.rule_audit,
         poll,
         retry,
         fetch_workers: args.fetch_workers,

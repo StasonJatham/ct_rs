@@ -10,6 +10,7 @@ use ct_rs::{
     rules::Rules,
 };
 use reqwest::blocking::Client;
+use sha2::{Digest, Sha256};
 use std::{
     collections::VecDeque,
     sync::{
@@ -80,7 +81,7 @@ fn fetch(
                 Ok(hosts) if !hosts.is_empty() => matches.push(Match {
                     index,
                     hosts,
-                    certificate_der: settings.keep_cert.then(|| der.to_vec()),
+                    cert_sha256: settings.hash_matches.then(|| Sha256::digest(der).into()),
                 }),
                 Err(_) => malformed += 1,
                 _ => {}
@@ -129,7 +130,7 @@ fn fetch_window(
 
 #[derive(Clone, Copy)]
 pub struct Settings {
-    pub keep_cert: bool,
+    pub hash_matches: bool,
     pub poll: Duration,
     pub retry: RetryPolicy,
     pub fetch_workers: u8,
