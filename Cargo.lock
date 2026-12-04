@@ -273,6 +273,7 @@ dependencies = [
  "base64",
  "clap",
  "httpdate",
+ "idna",
  "libc",
  "regex",
  "reqwest",

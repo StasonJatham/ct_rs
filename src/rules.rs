@@ -11,6 +11,7 @@ pub struct Rules {
     domains: HashSet<String>,
     literals: Option<AhoCorasick>,
     regexes: Vec<RegexSet>,
+    match_unicode: bool,
 }
 
 pub fn rule_lines(source: &str) -> impl Iterator<Item = (usize, &str)> {
@@ -30,6 +31,8 @@ impl Rules {
                 anyhow::ensure!(!pattern.is_empty(), "empty regex rule");
                 regexes.push(pattern);
             } else if let Some(domain) = line.strip_prefix("domain:") {
+                let domain = idna::domain_to_ascii(domain)
+                    .with_context(|| format!("invalid IDNA domain {domain:?}"))?;
                 let domain = domain.trim_end_matches('.');
                 anyhow::ensure!(
                     !domain.is_empty()
@@ -47,11 +50,22 @@ impl Rules {
                 );
                 domains.insert(domain.to_ascii_lowercase());
             } else {
-                literals.push(line);
+                literals.push(if line.is_ascii() {
+                    line.to_owned()
+                } else {
+                    let (normalized, status) = idna::domain_to_unicode(line);
+                    if status.is_ok() {
+                        normalized
+                    } else {
+                        line.to_lowercase()
+                    }
+                });
             }
         }
+        let match_unicode = !regexes.is_empty() || literals.iter().any(|rule| !rule.is_ascii());
         Ok(Self {
             domains,
+            match_unicode,
             literals: if literals.is_empty() {
                 None
             } else {
@@ -89,6 +103,25 @@ impl Rules {
         {
             return true;
         }
+        if self.matches_patterns(host) {
+            return true;
+        }
+        if !self.match_unicode || !host.contains("xn--") {
+            return false;
+        }
+        let name = host.strip_prefix("*.").unwrap_or(host);
+        let (unicode, status) = idna::domain_to_unicode(name);
+        if status.is_err() || unicode == name {
+            return false;
+        }
+        if name == host {
+            self.matches_patterns(&unicode)
+        } else {
+            self.matches_patterns(&format!("*.{unicode}"))
+        }
+    }
+
+    fn matches_patterns(&self, host: &str) -> bool {
         self.literals.as_ref().is_some_and(|set| set.is_match(host))
             || self.regexes.iter().any(|set| set.is_match(host))
     }
@@ -139,5 +172,59 @@ mod tests {
             assert!(!rules.matches(host), "{host}");
         }
         assert!(Rules::compile("domain:-invalid.org").is_err());
+    }
+
+    #[test]
+    fn literal_rules_cover_ascii_and_idna_substrings() {
+        let rules = Rules::compile("  # comment\n\nkarl-fail\nu8293rhufbn\nÖRSA.de\n").unwrap();
+        let host = idna::domain_to_ascii("örsa.de").unwrap();
+        assert_eq!(rules.len(), 3);
+        assert!(rules.matches("a.karl-fail.example"));
+        assert!(rules.matches("u8293rhufbn.example"));
+        assert!(rules.matches(&host));
+        assert!(rules.matches(&format!("*.{host}")));
+        assert!(!rules.matches("karlfail.example"));
+
+        let decomposed = Rules::compile("o\u{308}rsa").unwrap();
+        assert!(decomposed.matches(&host));
+    }
+
+    #[test]
+    fn idna_domains_keep_dns_label_boundaries() {
+        let host = idna::domain_to_ascii("örsa.de").unwrap();
+        for source in [String::from("domain:ÖRSA。DE."), format!("domain:{host}")] {
+            let rules = Rules::compile(&source).unwrap();
+            assert!(rules.matches(&host));
+            assert!(rules.matches(&format!("*.{host}")));
+            assert!(rules.matches(&format!("www.{host}")));
+            assert!(!rules.matches(&format!("other-{host}")));
+            assert!(!rules.matches(&format!("{host}.example")));
+        }
+        for domain in ["xn--.de", "*.örsa.de", "örsa..de", "https://örsa.de"] {
+            assert!(Rules::compile(&format!("domain:{domain}")).is_err());
+        }
+    }
+
+    #[test]
+    fn regexes_preserve_anchors_and_wildcards_in_both_idna_forms() {
+        let host = idna::domain_to_ascii("örsa.de").unwrap();
+        let anchored = Rules::compile(r"re:^örsa\.de$").unwrap();
+        assert!(anchored.matches(&host));
+        assert!(!anchored.matches(&format!("www.{host}")));
+        assert!(!anchored.matches(&format!("*.{host}")));
+        assert!(!anchored.matches("xn--.de"));
+
+        let wildcard = Rules::compile(r"re:^\*\.\p{L}+\.de$").unwrap();
+        assert!(wildcard.matches(&format!("*.{host}")));
+        assert!(!wildcard.matches(&host));
+        assert!(
+            Rules::compile(&format!(r"re:^{host}$"))
+                .unwrap()
+                .matches(&host)
+        );
+
+        for bad in ["re:", "re:[", r"re:(foo)\1", "re:(?=foo)"] {
+            assert!(Rules::compile(bad).is_err(), "{bad}");
+        }
     }
 }

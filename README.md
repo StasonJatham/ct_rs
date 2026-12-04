@@ -55,6 +55,11 @@ Put one rule per line in `rules.txt`. Valid edits reload automatically.
 | `domain:example.net` | The domain and its subdomains |
 | `re:(^\|\.)example\.org$` | A Rust regex against the hostname |
 
+Literal rules such as `karl-fail` and `u8293rhufbn` match substrings.
+Unicode literals such as `örsa.de` also match Punycode hostnames from CT.
+Use `domain:örsa.de` when you want DNS label boundaries. Regexes can match
+the Punycode or decoded Unicode form, including any leading wildcard.
+
 Use `-a -r rules.txt -d matches.sqlite` to rank individual rules by throughput,
 slowest first. The audit uses 1,000 recent hostnames from SQLite when available
 and collects a fresh live sample otherwise. Omit `-d` to sample live directly.
