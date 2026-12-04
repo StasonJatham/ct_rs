@@ -48,6 +48,7 @@ match time, CPU, and RAM. Set `NO_COLOR=1` for a colorless dashboard.
 ## Matching rules
 
 Put one rule per line in `rules.txt`. Valid edits reload automatically.
+For agents, see the [rule authoring and validation skill](.agents/skills/ct-rs-rules/SKILL.md).
 
 | Example | Matches |
 | --- | --- |
