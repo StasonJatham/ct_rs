@@ -4,95 +4,78 @@
   <img src="assets/mascot.png" width="220" alt="The ct_rs crab mascot holding a Certificate Transparency certificate">
 </p>
 
-A real-time Certificate Transparency monitor in Rust. Follow public CT logs,
-match DNS names against rules you can edit live, and stream matches as JSON
-Lines or save them to SQLite.
+A real-time Certificate Transparency (CT) monitor in Rust. Match newly logged
+hostnames against rules you can edit while it runs, then stream matches as
+JSON Lines or save them to SQLite.
 
-## Build and run
+## Quickstart
 
 ```sh
 cargo build --release --locked
 cp rules.example.txt rules.txt
-./target/release/ct_rs --rules rules.txt
+./target/release/ct_rs -r rules.txt
 ```
 
-Add `--db matches.sqlite` for persistent output or `--keep-cert` to retain
-the leaf certificate. Startup follows the current head. Add `--resume` with
-`--db` to catch up from a saved position after downtime.
+By default, ct_rs follows active logs from the Chrome and Apple lists, starting
+at their current heads. It reads both RFC 6962 and static CT logs directly.
 
-On a terminal, stderr shows a smoothed ingestion rate, entry and match totals,
-log health, and active rules. It also shows process CPU and resident RAM on
-macOS and Linux. One full CPU core is 100%. Rule match time is the average for sampled hostnames and
-excludes certificate parsing. The monitor paces shared endpoints and honors server cooldowns
-on the affected host. Retry delays start at the poll interval and double up
-to 32 times that delay by default. Override them with `--retry-base-ms` and
-`--retry-max-ms`. A server's `Retry-After` can extend the wait beyond the cap.
-A forbidden endpoint uses the cap for recovery probes. Missing tiles and empty
-pages keep the cursor at the first unread entry and double the initial retry
-delay. Checkpoints have a 5-second timeout and their own retry schedule. Data
-requests keep the 60-second timeout. Providers slow down after repeated 429s
-and share request slots between checkpoints and data when both are waiting.
-Use `-D monitor.log` for retries, timeouts, and per-provider request counts while the
-dashboard is open. Use `--no-ui` for plain diagnostics or
-`NO_COLOR=1` for a colorless dashboard. Redirected stderr disables the dashboard
-automatically. Match records still go to stdout as JSON Lines unless you use
-SQLite.
+| Option | What it does |
+| --- | --- |
+| `-d matches.sqlite` | Save matches and log cursors together in SQLite |
+| `--resume` | With SQLite, catch up from saved cursors |
+| `--keep-cert` | Include leaf certificates in the output |
+| `--no-ui` | Disable the terminal dashboard |
+| `-D monitor.log` | Log per-provider request counts, retries, and timeouts |
+| `--log URL` / `--tiled-log URL` | Follow specific legacy or static log endpoints |
+| `--help` | Show all options |
 
-## How it works
+The dashboard runs on stderr and shows throughput, log health, sampled rule
+match time, CPU, and RAM. Set `NO_COLOR=1` for a colorless dashboard.
 
-The monitor combines Chrome and Apple log lists, refreshes them while running,
-and reads both RFC 6962 and static CT logs directly. It fetches backlog ranges
-in parallel and saves SQLite matches and cursors together.
+## Matching rules
 
-Use one rule per line in `rules.txt`. Plain text uses Aho–Corasick,
-`domain:example.com` matches a domain and its subdomains, and `re:` introduces
-a Rust regex. Valid edits take effect without restarting.
+Put one rule per line in `rules.txt`. Valid edits reload automatically.
 
-Use `--log URL` or `--tiled-log URL` to select endpoints. For an explicitly
-selected log, use `--poll-ms 100` where operator limits allow it.
-Run `ct_rs -h` or `ct_rs --help` for all short and long options.
+| Example | Matches |
+| --- | --- |
+| `login` | Literal substring using Aho–Corasick |
+| `domain:example.net` | The domain and its subdomains |
+| `re:(^|\.)example\.org$` | A Rust regex against the hostname |
 
-## Audit your rules
+Use `-a -r rules.txt -d matches.sqlite` to rank individual rules by throughput,
+slowest first. The audit uses 1,000 recent hostnames from SQLite when available
+and collects a fresh live sample otherwise. Omit `-d` to sample live directly.
 
-Run `ct_rs -a -r rules.txt -d matches.sqlite` to rank individual rules by
-throughput, slowest first. SQLite keeps a bounded recent sample of fetched
-DNS names, including nonmatches. If fewer than 1,000 are available, the audit
-collects 1,000 from new live entries, prints the ranking, and exits. You can
-omit `-d` to use live data directly. The timings are per-rule measurements.
-The live matcher combines rules, so their timings do not add up to its cost.
+## Handling log failures
 
-## Benchmark on public CT data
+ct_rs slows requests after HTTP 429s and honors `Retry-After`. Retry delays
+double up to a local cap. Use `--retry-base-ms` and `--retry-max-ms` to tune
+the retry base and cap. By default, the base is the poll interval and the cap
+is 32× the base. Missing tiles
+and empty pages leave the cursor at the first unread entry. Checkpoint
+requests get 5 seconds and data requests get 60 seconds.
 
-| 500 domain suffix rules | Entries/s |
+## Benchmark
+
+**8.58× the in-memory parsing and matching throughput of Cert Spotter** on an
+Apple M4 with 500 domain suffix rules.
+
+| Tool | Entries/s |
 | --- | ---: |
 | ct_rs | **634,506** |
-| Cert Spotter | **73,910** |
-| Speedup | **8.58×** |
+| Cert Spotter | 73,910 |
 
-Both programs agreed on all 3,840 entries from five public CT logs, including
-484 matches. The 500 rules came from separate public CT tiles. These are
-single-threaded medians of five runs of 384,000 scans on an Apple M4
-(Rust 1.96.0, Go 1.27.4). The benchmark times in-memory parsing and matching.
-Network I/O, output, and CT audit work are outside the timed section.
-[Cert Spotter revision](https://github.com/SSLMate/certspotter/tree/0c644cfecc86253cd48255db76cf6abd8e989509)
+Both tools agreed on 484 matches across 3,840 entries from five public CT
+logs. Results are single-threaded medians of five runs of 384,000 scans
+(Rust 1.96.0, Go 1.27.4). The timed workload excludes network I/O, output, and
+CT verification. Cert Spotter verifies signed tree heads and Merkle proofs.
+ct_rs focuses on hostname monitoring and omits those checks.
 
-### Why it is faster
-
-- **Less parsing and allocation.** For common v3 entries, ct_rs borrows DER
-  slices and streams X.509 extensions and DNS names. Cert Spotter builds
-  certificate metadata, including issuer, validity, and serial information.
-- **Fewer rule comparisons.** ct_rs checks DNS-label suffixes against a hash
-  set. Cert Spotter splits hostnames into labels and walks its watchlist,
-  applying its wildcard matching rules.
-
-Cert Spotter also verifies signed tree heads and Merkle proofs. ct_rs
-focuses on hostname monitoring and omits those checks.
-
-The Rust benchmark replays the same public CT tiles with your rules. You can
-also pass local DER files as positional arguments. The historical comparison
-harness is available at the commit that published the result.
-[Original comparison harness](https://github.com/StasonJatham/ct_rs/tree/029f060292f1a59bf1af9cdcff09f61473bc0fec/benchmarks)
+ct_rs borrows DER slices, extracts DNS names without building full certificate
+metadata, and checks domain suffixes with a hash set.
 
 ```sh
 cargo run --release --locked --example benchmark -- --rules rules.txt
 ```
+
+[Original comparison harness](https://github.com/StasonJatham/ct_rs/tree/029f060292f1a59bf1af9cdcff09f61473bc0fec/benchmarks) · [Cert Spotter revision](https://github.com/SSLMate/certspotter/tree/0c644cfecc86253cd48255db76cf6abd8e989509)
