@@ -3,10 +3,14 @@ use anyhow::{Context, Result};
 use regex::RegexSet;
 use std::collections::HashSet;
 
+// Bound the number of patterns sharing one lazy DFA cache. Large mixed sets
+// can exhaust that cache and fall back to the much slower PikeVM.
+const REGEX_GROUP_SIZE: usize = 64;
+
 pub struct Rules {
     domains: HashSet<String>,
     literals: Option<AhoCorasick>,
-    regexes: RegexSet,
+    regexes: Vec<RegexSet>,
 }
 
 impl Rules {
@@ -54,7 +58,11 @@ impl Rules {
                         .context("compile literal rules")?,
                 )
             },
-            regexes: RegexSet::new(regexes).context("compile regex rules")?,
+            regexes: regexes
+                .chunks(REGEX_GROUP_SIZE)
+                .map(RegexSet::new)
+                .collect::<std::result::Result<_, _>>()
+                .context("compile regex rules")?,
         })
     }
 
@@ -71,13 +79,39 @@ impl Rules {
         {
             return true;
         }
-        self.literals.as_ref().is_some_and(|set| set.is_match(host)) || self.regexes.is_match(host)
+        self.literals.as_ref().is_some_and(|set| set.is_match(host))
+            || self.regexes.iter().any(|set| set.is_match(host))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn regex_groups_match_the_same_hosts_as_a_single_set() {
+        let patterns: Vec<_> = (0..=REGEX_GROUP_SIZE)
+            .map(|index| format!(r"^node{index}\.[a-z]+$"))
+            .chain([r"\bβeta\.example$".to_owned(), "^(a|b)*$".to_owned()])
+            .collect();
+        let source = patterns
+            .iter()
+            .map(|pattern| format!("re:{pattern}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let grouped = Rules::compile(&source).unwrap();
+        let single = RegexSet::new(&patterns).unwrap();
+        for host in [
+            "node0.net",
+            "node64.dev",
+            "node65.com",
+            "βeta.example",
+            "abba",
+            "",
+        ] {
+            assert_eq!(grouped.matches(host), single.is_match(host), "{host}");
+        }
+    }
 
     #[test]
     fn domain_rules_match_only_complete_labels() {
