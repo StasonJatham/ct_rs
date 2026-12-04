@@ -10,10 +10,23 @@ JSON Lines or save them to SQLite.
 
 ## Quickstart
 
+With Git and Rust installed, clone, build, and start monitoring live CT logs.
+
 ```sh
+git clone https://github.com/StasonJatham/ct_rs.git
+cd ct_rs
 cargo build --release --locked
 cp examples/rules.txt rules.txt
 ./target/release/ct_rs -r rules.txt
+```
+
+Matches stream to stdout as JSON Lines. Edit `rules.txt` while the monitor is
+running to change what it matches. Press Ctrl+C to stop.
+
+To save matches locally, run with SQLite.
+
+```sh
+./target/release/ct_rs -r rules.txt -d matches.sqlite
 ```
 
 By default, ct_rs follows active logs from the Chrome and Apple lists, starting
