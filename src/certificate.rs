@@ -70,8 +70,13 @@ fn element(input: &[u8], identifier: u8) -> Option<(&[u8], &[u8])> {
 }
 
 pub fn matching_hosts(der: &[u8], rules: &Rules) -> Result<Vec<String>> {
+    matching_hosts_by(der, |host| rules.matches(host))
+}
+
+/// Apply a matcher to each normalized DNS name exposed by the certificate.
+pub fn matching_hosts_by(der: &[u8], mut matches: impl FnMut(&str) -> bool) -> Result<Vec<String>> {
     if let Some(san) = borrowed_san(der)
-        && let Some(hosts) = matching_dns_hosts(san, rules)?
+        && let Some(hosts) = matching_dns_hosts(san, &mut matches)?
     {
         return Ok(hosts);
     }
@@ -81,7 +86,7 @@ pub fn matching_hosts(der: &[u8], rules: &Rules) -> Result<Vec<String>> {
         .map_err(|error| anyhow::anyhow!("{error}"))?;
     ensure!(rest.is_empty(), "trailing certificate data");
     if let Some(extension) = cert.get_extension_unique(&OID_X509_EXT_SUBJECT_ALT_NAME)?
-        && let Some(hosts) = matching_dns_hosts(extension.value, rules)?
+        && let Some(hosts) = matching_dns_hosts(extension.value, &mut matches)?
     {
         return Ok(hosts);
     }
@@ -91,14 +96,17 @@ pub fn matching_hosts(der: &[u8], rules: &Rules) -> Result<Vec<String>> {
         .iter_common_name()
         .filter_map(|cn| cn.as_str().ok())
     {
-        add_host(cn, rules, &mut hosts);
+        add_host(cn, &mut matches, &mut hosts);
     }
     hosts.sort_unstable();
     hosts.dedup();
     Ok(hosts)
 }
 
-fn matching_dns_hosts(san: &[u8], rules: &Rules) -> Result<Option<Vec<String>>> {
+fn matching_dns_hosts(
+    san: &[u8],
+    matches: &mut impl FnMut(&str) -> bool,
+) -> Result<Option<Vec<String>>> {
     let (rest, san) = Sequence::from_der(san).map_err(|error| anyhow::anyhow!("{error}"))?;
     ensure!(rest.is_empty(), "trailing SAN data");
     let mut names = san.content.as_ref();
@@ -108,7 +116,7 @@ fn matching_dns_hosts(san: &[u8], rules: &Rules) -> Result<Option<Vec<String>>> 
             GeneralName::from_der(names).map_err(|error| anyhow::anyhow!("{error}"))?;
         names = rest;
         if let GeneralName::DNSName(host) = name {
-            add_host(host, rules, hosts.get_or_insert_with(Vec::new));
+            add_host(host, matches, hosts.get_or_insert_with(Vec::new));
         }
     }
     if let Some(hosts) = &mut hosts {
@@ -118,14 +126,14 @@ fn matching_dns_hosts(san: &[u8], rules: &Rules) -> Result<Option<Vec<String>>> 
     Ok(hosts)
 }
 
-fn add_host(host: &str, rules: &Rules, hosts: &mut Vec<String>) {
+fn add_host(host: &str, matches: &mut impl FnMut(&str) -> bool, hosts: &mut Vec<String>) {
     let host = host.trim_end_matches('.');
     let host = if host.bytes().any(|byte| byte.is_ascii_uppercase()) {
         Cow::Owned(host.to_ascii_lowercase())
     } else {
         Cow::Borrowed(host)
     };
-    if rules.matches(&host) {
+    if matches(&host) {
         hosts.push(host.into_owned());
     }
 }

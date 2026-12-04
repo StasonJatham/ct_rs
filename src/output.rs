@@ -1,8 +1,10 @@
+use crate::audit;
 use anyhow::{Context, Result};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Serialize, Serializer};
 use std::{
+    collections::VecDeque,
     fs::{File, OpenOptions},
     io::{BufWriter, Write},
     path::PathBuf,
@@ -23,6 +25,7 @@ fn serialize_der<S: Serializer>(der: &Option<&[u8]>, serializer: S) -> Result<S:
 pub struct Output {
     database: Option<Connection>,
     _lock: Option<File>,
+    audit: Option<Vec<String>>,
 }
 
 impl Output {
@@ -31,6 +34,7 @@ impl Output {
             return Ok(Self {
                 database: None,
                 _lock: None,
+                audit: None,
             });
         };
         let database = Connection::open(&path)?;
@@ -53,12 +57,30 @@ impl Output {
                  log TEXT NOT NULL, entry_index INTEGER NOT NULL,
                  hosts TEXT NOT NULL, certificate_der BLOB,
                  PRIMARY KEY (log, entry_index)
-             ) WITHOUT ROWID;",
+             ) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS audit_samples (
+                 sequence INTEGER PRIMARY KEY, hosts TEXT NOT NULL
+             );",
         )?;
         Ok(Self {
             database: Some(database),
             _lock: Some(lock),
+            audit: None,
         })
+    }
+
+    pub fn audit_only() -> Self {
+        Self {
+            database: None,
+            _lock: None,
+            audit: Some(Vec::with_capacity(audit::SIZE)),
+        }
+    }
+
+    pub fn audit_sample(&self) -> Option<&[String]> {
+        self.audit
+            .as_deref()
+            .filter(|sample| sample.len() == audit::SIZE)
     }
 
     pub fn position(&self, log: &str) -> Result<Option<u64>> {
@@ -77,8 +99,16 @@ impl Output {
         }
     }
 
-    pub fn save(&mut self, log: &str, position: u64, matches: &[Match]) -> Result<()> {
-        if let Some(db) = &mut self.database {
+    pub fn save(
+        &mut self,
+        log: &str,
+        position: u64,
+        matches: &[Match],
+        hosts: VecDeque<String>,
+    ) -> Result<()> {
+        if let Some(sample) = &mut self.audit {
+            sample.extend(hosts.into_iter().take(audit::SIZE - sample.len()));
+        } else if let Some(db) = &mut self.database {
             let tx = db.transaction()?;
             {
                 let mut insert =
@@ -97,33 +127,51 @@ impl Output {
                  ON CONFLICT(log) DO UPDATE SET next_index = excluded.next_index",
             )?
             .execute(params![log, i64::try_from(position)?])?;
+            if !hosts.is_empty() {
+                tx.prepare_cached(
+                    "INSERT INTO audit_samples (sequence, hosts)
+                     SELECT COALESCE(MAX(sequence), 0) + ?1, ?2 FROM audit_samples",
+                )?
+                .execute(params![
+                    i64::try_from(hosts.len())?,
+                    serde_json::to_string(&hosts)?
+                ])?;
+                tx.prepare_cached(
+                    "DELETE FROM audit_samples WHERE sequence <=
+                     (SELECT MAX(sequence) FROM audit_samples) - ?1",
+                )?
+                .execute([audit::SIZE as i64])?;
+            }
             tx.commit()?;
         } else if !matches.is_empty() {
-            let mut out = BufWriter::new(std::io::stdout().lock());
-            #[derive(Serialize)]
-            struct Record<'a> {
-                log: &'a str,
-                index: u64,
-                hosts: &'a [String],
-                #[serde(
-                    skip_serializing_if = "Option::is_none",
-                    serialize_with = "serialize_der"
-                )]
-                certificate_der: Option<&'a [u8]>,
-            }
-            for entry in matches {
-                serde_json::to_writer(
-                    &mut out,
-                    &Record {
-                        log,
-                        index: entry.index,
-                        hosts: &entry.hosts,
-                        certificate_der: entry.certificate_der.as_deref(),
-                    },
-                )?;
-                out.write_all(b"\n")?;
-            }
-            out.flush()?;
+            crate::console::with_stdout(|| -> Result<()> {
+                let mut out = BufWriter::new(std::io::stdout().lock());
+                #[derive(Serialize)]
+                struct Record<'a> {
+                    log: &'a str,
+                    index: u64,
+                    hosts: &'a [String],
+                    #[serde(
+                        skip_serializing_if = "Option::is_none",
+                        serialize_with = "serialize_der"
+                    )]
+                    certificate_der: Option<&'a [u8]>,
+                }
+                for entry in matches {
+                    serde_json::to_writer(
+                        &mut out,
+                        &Record {
+                            log,
+                            index: entry.index,
+                            hosts: &entry.hosts,
+                            certificate_der: entry.certificate_der.as_deref(),
+                        },
+                    )?;
+                    out.write_all(b"\n")?;
+                }
+                out.flush()?;
+                Ok(())
+            })?;
         }
         Ok(())
     }

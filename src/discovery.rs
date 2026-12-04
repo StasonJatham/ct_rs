@@ -1,5 +1,5 @@
-use crate::logs::Log;
 use anyhow::{Context, Result};
+use ct_rs::logs::Log;
 use reqwest::{Url, blocking::Client};
 use serde::Deserialize;
 use std::{collections::HashSet, sync::mpsc::SyncSender, thread, time::Duration};
@@ -72,7 +72,7 @@ pub fn refresh(
                 Ok(logs) => *snapshot = logs,
                 Err(error) => {
                     failed = true;
-                    eprintln!("{error:#}");
+                    crate::console::notice(format_args!("{error:#}"));
                 }
             }
         }

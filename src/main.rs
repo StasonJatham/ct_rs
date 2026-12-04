@@ -1,79 +1,142 @@
+mod audit;
+mod console;
 mod discovery;
-mod logs;
 mod monitor;
 mod output;
+mod process_usage;
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use ct_rs::rules::Rules;
-use logs::Log;
+use ct_rs::{logs::Log, retry::RetryPolicy, rules::Rules};
 use output::Output;
 use reqwest::blocking::Client;
 use std::{
     collections::{HashMap, HashSet},
     fs,
     path::PathBuf,
-    sync::{
-        Arc, Mutex, RwLock,
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    },
+    sync::{Arc, Mutex, RwLock, atomic::Ordering, mpsc},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[derive(Parser)]
-#[command(about = "Follow public CT logs and match DNS hostnames")]
+#[command(
+    version,
+    about = "Real-time Certificate Transparency hostname monitor",
+    long_about = "Follow public Certificate Transparency logs and match DNS names with live-reloadable rules. By default, ct_rs follows the active Chrome and Apple log rosters.",
+    after_help = "Examples:\n  ct_rs -r rules.txt                  Follow live and emit JSON Lines\n  ct_rs -r rules.txt -d matches.db    Save matches to SQLite\n  ct_rs -r rules.txt -q               Run with plain diagnostics\n\nThe dashboard uses stderr. Set NO_COLOR=1 to keep the dashboard without colors."
+)]
 #[command(group(clap::ArgGroup::new("explicit_logs").args(["log", "tiled_log"]).multiple(true)))]
 struct Args {
-    #[arg(long, default_value = "rules.txt")]
+    #[arg(
+        long,
+        short = 'r',
+        help_heading = "Rules and output",
+        default_value = "rules.txt"
+    )]
     rules: PathBuf,
     /// Write matches and resumable positions to this SQLite database.
-    #[arg(long)]
+    #[arg(long, short = 'd', help_heading = "Rules and output")]
     db: Option<PathBuf>,
     /// Catch up from the saved SQLite position after a restart.
-    #[arg(long, requires = "db")]
+    #[arg(long, short = 'R', help_heading = "Rules and output", requires = "db")]
     resume: bool,
     /// Include the leaf certificate or precertificate.
-    #[arg(long)]
+    #[arg(long, short = 'c', help_heading = "Rules and output")]
     keep_cert: bool,
     /// Seconds between tree head polls.
-    #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u64).range(1..))]
+    #[arg(long, short = 'p', help_heading = "Polling and catch-up", default_value_t = 5, value_parser = clap::value_parser!(u64).range(1..))]
     poll: u64,
     /// Override the poll interval in milliseconds for explicitly selected logs.
-    #[arg(long, value_parser = clap::value_parser!(u64).range(100..), requires = "explicit_logs")]
+    #[arg(long, short = 'm', help_heading = "Polling and catch-up", value_parser = clap::value_parser!(u64).range(100..), requires = "explicit_logs")]
     poll_ms: Option<u64>,
+    /// First retry delay in milliseconds. Defaults to the poll interval.
+    #[arg(long, short = 'b', help_heading = "Polling and catch-up", value_parser = clap::value_parser!(u64).range(1..))]
+    retry_base_ms: Option<u64>,
+    /// Maximum local retry delay in milliseconds. Defaults to 32 times the first delay.
+    #[arg(long, short = 'B', help_heading = "Polling and catch-up", value_parser = clap::value_parser!(u64).range(1..))]
+    retry_max_ms: Option<u64>,
     /// Concurrent requests per log during catch-up.
-    #[arg(long, default_value_t = 4, visible_alias = "tile-workers", value_parser = clap::value_parser!(u8).range(1..=16))]
+    #[arg(long, short = 'w', help_heading = "Polling and catch-up", default_value_t = 4, visible_alias = "tile-workers", value_parser = clap::value_parser!(u8).range(1..=16))]
     fetch_workers: u8,
     /// Legacy read URL. Repeat to select multiple logs.
-    #[arg(long)]
+    #[arg(long, short = 'l', help_heading = "Log sources")]
     log: Vec<String>,
     /// Static CT monitoring URL. Repeat to select multiple logs.
-    #[arg(long)]
+    #[arg(long, short = 't', help_heading = "Log sources")]
     tiled_log: Vec<String>,
     /// Replace the default Chrome and Apple log-list URLs. Repeat to combine lists.
-    #[arg(long, conflicts_with = "explicit_logs")]
+    #[arg(
+        long,
+        short = 'L',
+        help_heading = "Log sources",
+        conflicts_with = "explicit_logs"
+    )]
     log_list: Vec<String>,
     /// Interval between log-list refreshes.
-    #[arg(long, default_value_t = 300, value_parser = clap::value_parser!(u64).range(1..))]
+    #[arg(long, short = 's', help_heading = "Log sources", default_value_t = 300, value_parser = clap::value_parser!(u64).range(1..))]
     refresh_secs: u64,
+    /// Disable the interactive status panel. Diagnostics still go to stderr.
+    #[arg(long, short = 'q', help_heading = "Display")]
+    no_ui: bool,
+    /// Append monitor diagnostics to a file, including when the dashboard is enabled.
+    #[arg(long, short = 'D', help_heading = "Display")]
+    diagnostics: Option<PathBuf>,
+    /// Rank individual rules using 1,000 recently fetched hostnames, then exit.
+    #[arg(
+        long,
+        short = 'a',
+        help_heading = "Rules and output",
+        conflicts_with = "resume"
+    )]
+    rule_audit: bool,
 }
 
 struct Worker {
     handle: thread::JoinHandle<Result<()>>,
-    stopped: Arc<AtomicBool>,
+    state: Arc<monitor::WorkerState>,
 }
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    let poll = args
+        .poll_ms
+        .map_or(Duration::from_secs(args.poll), Duration::from_millis);
+    let initial = args.retry_base_ms.map_or(poll, Duration::from_millis);
+    let maximum = args
+        .retry_max_ms
+        .map_or_else(|| initial.saturating_mul(32), Duration::from_millis);
+    let retry = RetryPolicy::new(initial, maximum)?;
     let mut previous = fs::read_to_string(&args.rules).context("read initial rules file")?;
-    let rules = Arc::new(RwLock::new(Arc::new(Rules::compile(&previous)?)));
-    let output = Arc::new(Mutex::new(Output::open(args.db)?));
+    let compiled = Rules::compile(&previous)?;
+    let sqlite = args.db.is_some();
+    if args.rule_audit {
+        anyhow::ensure!(!compiled.is_empty(), "rule audit needs at least one rule");
+        if let Some(path) = &args.db
+            && let Some(hosts) = audit::saved_hosts(path)?
+        {
+            return audit::report(&previous, &hosts, "SQLite");
+        }
+        eprintln!("Collecting 1,000 hostnames from new CT entries...");
+    }
+    let rules = Arc::new(RwLock::new(Arc::new(compiled)));
+    let output = if args.rule_audit {
+        Output::audit_only()
+    } else {
+        Output::open(args.db)?
+    };
+    let output = Arc::new(Mutex::new(output));
+    let mut next_provider_report = args.diagnostics.as_ref().map(|_| Instant::now());
+    if let Some(path) = &args.diagnostics {
+        console::open_diagnostics(path)
+            .with_context(|| format!("open diagnostics {}", path.display()))?;
+    }
     let client = Client::builder()
         .user_agent(concat!("ct_rs/", env!("CARGO_PKG_VERSION")))
-        .timeout(Duration::from_secs(30))
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(60))
         .build()?;
+    console::init(args.no_ui || args.rule_audit, sqlite);
     let explicit: Vec<_> = args
         .log
         .iter()
@@ -98,22 +161,37 @@ fn main() -> Result<()> {
     }
     let settings = monitor::Settings {
         keep_cert: args.keep_cert,
-        poll: args
-            .poll_ms
-            .map_or(Duration::from_secs(args.poll), Duration::from_millis),
+        poll,
+        retry,
         fetch_workers: args.fetch_workers,
         resume: args.resume,
+        capture_hosts: sqlite || args.rule_audit,
+        audit_only: args.rule_audit,
     };
     let mut workers: HashMap<String, Worker> = HashMap::new();
     let mut read_error = None;
     loop {
+        if args.rule_audit {
+            let sample = output
+                .lock()
+                .map_err(|_| anyhow::anyhow!("output lock poisoned"))?
+                .audit_sample()
+                .map(<[String]>::to_vec);
+            if let Some(sample) = sample {
+                for worker in workers.values() {
+                    worker.state.stopped.store(true, Ordering::Relaxed);
+                    worker.handle.thread().unpark();
+                }
+                return audit::report(&previous, &sample, "live CT logs");
+            }
+        }
         if automatic {
             match updates.try_recv() {
                 Ok(logs) => {
                     let desired: HashSet<_> = logs.iter().map(|log| &log.url).collect();
                     for (url, worker) in &workers {
                         if !desired.contains(url) {
-                            worker.stopped.store(true, Ordering::Relaxed);
+                            worker.state.stopped.store(true, Ordering::Relaxed);
                             worker.handle.thread().unpark();
                         }
                     }
@@ -138,38 +216,88 @@ fn main() -> Result<()> {
         }
         for log in &selected {
             workers.entry(log.url.clone()).or_insert_with(|| {
-                let (client, log, rules, output) =
-                    (client.clone(), log.clone(), rules.clone(), output.clone());
-                let stopped = Arc::new(AtomicBool::new(false));
-                let stop_signal = stopped.clone();
+                let (client, log, rules, output) = (
+                    client.clone(),
+                    log.clone()
+                        .with_retry_policy(retry)
+                        .with_checkpoint_timeout(Duration::from_secs(5)),
+                    rules.clone(),
+                    output.clone(),
+                );
+                let state = Arc::new(monitor::WorkerState::default());
+                let worker_state = state.clone();
                 let handle = thread::spawn(move || {
-                    monitor::run(client, log, rules, output, settings, stop_signal)
+                    monitor::run(client, log, rules, output, settings, worker_state)
                 });
-                Worker { handle, stopped }
+                Worker { handle, state }
             });
         }
-        match fs::read_to_string(&args.rules) {
-            Ok(source) => {
-                read_error = None;
-                if source != previous {
-                    match Rules::compile(&source) {
-                        Ok(updated) => {
-                            *rules
-                                .write()
-                                .map_err(|_| anyhow::anyhow!("rules lock poisoned"))? =
-                                Arc::new(updated);
-                            eprintln!("reloaded {}", args.rules.display());
+        if !args.rule_audit {
+            match fs::read_to_string(&args.rules) {
+                Ok(source) => {
+                    read_error = None;
+                    if source != previous {
+                        match Rules::compile(&source) {
+                            Ok(updated) => {
+                                *rules
+                                    .write()
+                                    .map_err(|_| anyhow::anyhow!("rules lock poisoned"))? =
+                                    Arc::new(updated);
+                                console::notice(format_args!("reloaded {}", args.rules.display()));
+                            }
+                            Err(error) => {
+                                console::notice(format_args!("keeping previous rules: {error:#}"))
+                            }
                         }
-                        Err(error) => eprintln!("keeping previous rules: {error:#}"),
+                        previous = source;
                     }
-                    previous = source;
+                }
+                Err(error) if read_error != Some(error.kind()) => {
+                    read_error = Some(error.kind());
+                    console::notice(format_args!("keeping previous rules: {error}"));
+                }
+                Err(_) => {}
+            }
+        }
+        if next_provider_report.is_some_and(|next| Instant::now() >= next) && !selected.is_empty() {
+            let mut reported = HashSet::new();
+            for log in &selected {
+                if let Some((provider, [data, checkpoints], [data_429, checkpoint_429], gap)) =
+                    log.provider_stats()
+                    && reported.insert(provider)
+                {
+                    console::write_diagnostic(format_args!(
+                        "provider {provider} requests data={data} checkpoint={checkpoints} 429 data={data_429} checkpoint={checkpoint_429} gap_ms={}",
+                        gap.as_millis()
+                    ));
                 }
             }
-            Err(error) if read_error != Some(error.kind()) => {
-                read_error = Some(error.kind());
-                eprintln!("keeping previous rules: {error}");
+            next_provider_report = Some(Instant::now() + Duration::from_secs(5));
+        }
+        if console::enabled() {
+            let mut status = console::Status {
+                logs: 0,
+                following: 0,
+                retrying: 0,
+                rate_limited: 0,
+                rules: rules
+                    .read()
+                    .map_err(|_| anyhow::anyhow!("rules lock poisoned"))?
+                    .len(),
+            };
+            for worker in workers
+                .values()
+                .filter(|worker| !worker.state.stopped.load(Ordering::Relaxed))
+            {
+                status.logs += 1;
+                match worker.state.health() {
+                    monitor::Health::Following => status.following += 1,
+                    monitor::Health::Retrying => status.retrying += 1,
+                    monitor::Health::RateLimited => status.rate_limited += 1,
+                    monitor::Health::Connecting => {}
+                }
             }
-            Err(_) => {}
+            console::render(status);
         }
         thread::sleep(Duration::from_millis(500));
     }

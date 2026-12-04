@@ -20,6 +20,24 @@ Add `--db matches.sqlite` for persistent output or `--keep-cert` to retain
 the leaf certificate. Startup follows the current head. Add `--resume` with
 `--db` to catch up from a saved position after downtime.
 
+On a terminal, stderr shows a smoothed ingestion rate, entry and match totals,
+log health, and active rules. It also shows process CPU and resident RAM on
+macOS and Linux. One full CPU core is 100%. Rule match time is the average for sampled hostnames and
+excludes certificate parsing. The monitor paces shared endpoints and honors server cooldowns
+on the affected host. Retry delays start at the poll interval and double up
+to 32 times that delay by default. Override them with `--retry-base-ms` and
+`--retry-max-ms`. A server's `Retry-After` can extend the wait beyond the cap.
+A forbidden endpoint uses the cap for recovery probes. Missing tiles and empty
+pages keep the cursor at the first unread entry and double the initial retry
+delay. Checkpoints have a 5-second timeout and their own retry schedule. Data
+requests keep the 60-second timeout. Providers slow down after repeated 429s
+and share request slots between checkpoints and data when both are waiting.
+Use `-D monitor.log` for retries, timeouts, and per-provider request counts while the
+dashboard is open. Use `--no-ui` for plain diagnostics or
+`NO_COLOR=1` for a colorless dashboard. Redirected stderr disables the dashboard
+automatically. Match records still go to stdout as JSON Lines unless you use
+SQLite.
+
 ## How it works
 
 The monitor combines Chrome and Apple log lists, refreshes them while running,
@@ -32,7 +50,16 @@ a Rust regex. Valid edits take effect without restarting.
 
 Use `--log URL` or `--tiled-log URL` to select endpoints. For an explicitly
 selected log, use `--poll-ms 100` where operator limits allow it.
-Run `ct_rs --help` for the other options.
+Run `ct_rs -h` or `ct_rs --help` for all short and long options.
+
+## Audit your rules
+
+Run `ct_rs -a -r rules.txt -d matches.sqlite` to rank individual rules by
+throughput, slowest first. SQLite keeps a bounded recent sample of fetched
+DNS names, including nonmatches. If fewer than 1,000 are available, the audit
+collects 1,000 from new live entries, prints the ranking, and exits. You can
+omit `-d` to use live data directly. The timings are per-rule measurements.
+The live matcher combines rules, so their timings do not add up to its cost.
 
 ## Benchmark on public CT data
 
@@ -61,6 +88,11 @@ Network I/O, output, and CT audit work are outside the timed section.
 Cert Spotter also verifies signed tree heads and Merkle proofs. ct_rs
 focuses on hostname monitoring and omits those checks.
 
+The Rust benchmark replays the same public CT tiles with your rules. You can
+also pass local DER files as positional arguments. The historical comparison
+harness is available at the commit that published the result.
+[Original comparison harness](https://github.com/StasonJatham/ct_rs/tree/029f060292f1a59bf1af9cdcff09f61473bc0fec/benchmarks)
+
 ```sh
-python3 benchmarks/run.py
+cargo run --release --locked --example benchmark -- --rules rules.txt
 ```

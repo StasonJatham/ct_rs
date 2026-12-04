@@ -13,15 +13,19 @@ pub struct Rules {
     regexes: Vec<RegexSet>,
 }
 
+pub fn rule_lines(source: &str) -> impl Iterator<Item = (usize, &str)> {
+    source.lines().enumerate().filter_map(|(index, line)| {
+        let line = line.trim();
+        (!line.is_empty() && !line.starts_with('#')).then_some((index + 1, line))
+    })
+}
+
 impl Rules {
     pub fn compile(source: &str) -> Result<Self> {
         let mut domains = HashSet::new();
         let mut literals = Vec::new();
         let mut regexes = Vec::new();
-        for line in source.lines().map(str::trim) {
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
+        for (_, line) in rule_lines(source) {
             if let Some(pattern) = line.strip_prefix("re:") {
                 anyhow::ensure!(!pattern.is_empty(), "empty regex rule");
                 regexes.push(pattern);
@@ -64,6 +68,12 @@ impl Rules {
                 .collect::<std::result::Result<_, _>>()
                 .context("compile regex rules")?,
         })
+    }
+
+    pub fn len(&self) -> usize {
+        self.domains.len()
+            + self.literals.as_ref().map_or(0, AhoCorasick::patterns_len)
+            + self.regexes.iter().map(RegexSet::len).sum::<usize>()
     }
 
     pub fn is_empty(&self) -> bool {
