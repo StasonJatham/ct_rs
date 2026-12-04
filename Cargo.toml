@@ -2,6 +2,9 @@
 name = "ct_rs"
 version = "0.1.0"
 edition = "2024"
+description = "Real-time Certificate Transparency hostname monitor"
+license = "MIT"
+repository = "https://github.com/StasonJatham/ct_rs"
 
 [dependencies]
 aho-corasick = "1"

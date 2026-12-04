@@ -119,7 +119,5 @@ cargo run --release --locked --example benchmark -- --rules rules.txt
 
 ## Contributing
 
-[Open an issue](https://github.com/StasonJatham/ct_rs/issues/new/choose) to report
-a bug or suggest a feature. For a pull request, describe the change and how you
-verified it. Include the benchmark command and results if the change claims a
-performance improvement.
+See the [contributing guide](CONTRIBUTING.md) for issue reports, pull requests,
+and local checks. The project is licensed under the [MIT License](LICENSE).
