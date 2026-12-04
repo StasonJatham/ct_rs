@@ -1,5 +1,9 @@
 # ct_rs
 
+<p align="center">
+  <img src="assets/mascot.png" width="220" alt="The ct_rs crab mascot holding a Certificate Transparency certificate">
+</p>
+
 A real-time Certificate Transparency monitor in Rust. Follow public CT logs,
 match DNS names against rules you can edit live, and stream matches as JSON
 Lines or save them to SQLite.
